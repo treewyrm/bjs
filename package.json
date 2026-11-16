@@ -1,6 +1,6 @@
 {
   "name": "@treewyrm/bjs",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Binary JSON: a compact, isomorphic storage format for records, bigint, typed arrays and raw bytes, with optional compression for mesh and bitmap data.",
   "keywords": [
     "binary",
