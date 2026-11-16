@@ -12,6 +12,12 @@ const SHUFFLE_RECORD = 0x04
 /** Every flag this version knows. A reader refuses any other bit. */
 const FLAGS = DELTA | SHUFFLE_ELEMENT | SHUFFLE_RECORD
 
+/** Flags whose step depends on the stride. Without one, the stride is 1 and not stored. */
+const STRIDED = DELTA | SHUFFLE_RECORD
+
+/** Whether a stride follows a flags byte. */
+export const isStrided = (flags: number): boolean => (flags & STRIDED) !== 0
+
 /** A filter with every field resolved, as it is stored. */
 export type ResolvedFilter = Required<Filter> | Required<Omit<Filter, 'shuffle'>>
 
@@ -142,6 +148,21 @@ export function getFilter(kind: Kind): Filter {
     default:
       return {}
   }
+}
+
+/**
+ * Filters for `search` to try on a kind: plain deflate always, since data that repeats whole is
+ * best left alone, and the default's steps one at a time. Each candidate costs a deflate.
+ */
+export function getCandidates(kind: Kind): Filter[] {
+  const candidates: Filter[] = [{}]
+
+  if (kind === Kind.Uint8Clamped) candidates.push({ delta: true }, { stride: 4, delta: true })
+  else if (kind >= Kind.Int16)
+    candidates.push({ shuffle: 'element' }, { delta: true, shuffle: 'element' })
+  else candidates.push({ delta: true })
+
+  return candidates
 }
 
 /**

@@ -1,0 +1,16 @@
+{
+  "description": "FixString, String8, UTF-16 when shorter or when a lone surrogate needs it, a UTF-16 key, and the string table: references, and a one-byte string that never enters it.",
+  "value": {
+    "short": "text",
+    "long": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "cjk": "中文字",
+    "surrogate": "a\ud800b",
+    "中文": [
+      "repeated",
+      "repeated",
+      "a",
+      "a",
+      "中文字"
+    ]
+  }
+}

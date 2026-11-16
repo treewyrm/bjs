@@ -5,7 +5,9 @@ import {
   decodeFilter,
   delta,
   encodeFilter,
+  getCandidates,
   getFilter,
+  isStrided,
   resolveFilter,
   revertFilter,
   shuffle,
@@ -155,6 +157,10 @@ describe('encodeFilter', () => {
     }
   })
 
+  it('stores a stride only for the steps that use it', () => {
+    deepStrictEqual([0x00, 0x01, 0x02, 0x04, 0x05].map(isStrided), [false, true, false, true, true])
+  })
+
   it('refuses unknown flags, and both shuffles at once', () => {
     throws(() => decodeFilter(0x08, 1), TypeError)
     throws(() => decodeFilter(0x06, 1), TypeError)
@@ -186,5 +192,21 @@ describe('getFilter', () => {
   it('leaves raw bytes to deflate alone', () => {
     for (const kind of [Kind.ArrayBuffer, Kind.DataView, Kind.Int8, Kind.Uint8])
       deepStrictEqual(getFilter(kind), {})
+  })
+})
+
+describe('getCandidates', () => {
+  it('always tries plain deflate, then the steps that suit the element width', () => {
+    deepStrictEqual(getCandidates(Kind.Float32), [
+      {},
+      { shuffle: 'element' },
+      { delta: true, shuffle: 'element' },
+    ])
+    deepStrictEqual(getCandidates(Kind.Uint8), [{}, { delta: true }])
+    deepStrictEqual(getCandidates(Kind.Uint8Clamped), [
+      {},
+      { delta: true },
+      { stride: 4, delta: true },
+    ])
   })
 })

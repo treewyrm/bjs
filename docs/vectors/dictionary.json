@@ -1,0 +1,23 @@
+{
+  "description": "A preset dictionary: keys and strings by index, and its checksum in the header.",
+  "options": {
+    "dictionary": {
+      "keys": [
+        "name",
+        "kind"
+      ],
+      "strings": [
+        "mesh",
+        "texture"
+      ]
+    }
+  },
+  "value": {
+    "name": "mesh",
+    "kind": "texture",
+    "extra": [
+      "mesh",
+      "other"
+    ]
+  }
+}

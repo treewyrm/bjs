@@ -1,49 +1,52 @@
 import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { crc32 } from 'node:zlib'
-import { type Binary, Kind, Tag, type Path, type BJSRecord } from './types.js'
+import { parse, seal, stored, structure } from './fixture.test.js'
 import read from './read.js'
+import {
+  type Binary,
+  type BJSRecord,
+  type Extension,
+  Kind,
+  Method,
+  type Path,
+  Tag,
+  type WriteOptions,
+} from './types.js'
 import write from './write.js'
 
-/** Document bytes as a checked-in reader would see them: everything up to the checksum, then it. */
-const sealed = (...bytes: number[]) => {
-  const body = Uint8Array.from(bytes)
-  const result = new Uint8Array(body.byteLength + 4)
-
-  result.set(body)
-  new DataView(result.buffer).setUint32(body.byteLength, crc32(body), true)
-  return result
-}
+const text = (value: string) => [...new TextEncoder().encode(value)]
 
 /**
- * Bytes of one value, stored as `{ v: value }`. The header before it is fixed — magic, version, one
- * key `v`, a one-entry record and key index 0 — and is nine bytes long.
+ * Bytes of one value, stored as `{ v: value }`. The structure before it is fixed — one key `v`, no
+ * payloads, a one-entry record and key index 0 — and is six bytes long.
  */
-const encode = async (value: unknown, options?: Parameters<typeof write>[1]) => [
-  ...(await write({ v: value } as BJSRecord, options)).subarray(9, -4),
-]
+const encode = async (value: unknown, options?: WriteOptions) =>
+  structure(await write({ v: value }, options)).slice(6)
+
+/** Descriptor of the one payload of `{ v: value }`: between the payload count and the root. */
+const describePayload = async (value: Binary, options?: WriteOptions) =>
+  structure(await write({ v: value }, options)).slice(4, -4)
 
 describe('write', () => {
   it('writes an empty record', async () => {
-    deepStrictEqual(await write({}), sealed(0x42, 0x4a, 0x53, 0x01, 0x00, 0x30))
+    deepStrictEqual(await write({}), seal(0x42, 0x4a, 0x53, 0x01, 0x00, ...stored([0, 0, 0x30])))
   })
 
   it('writes one key and one small integer', async () => {
     deepStrictEqual(
       await write({ a: 1 }),
-      sealed(0x42, 0x4a, 0x53, 0x01, 0x01, 0x02, 0x61, 0x31, 0x00, 0x81),
+      seal(0x42, 0x4a, 0x53, 0x01, 0x00, ...stored([0x01, 0x02, 0x61, 0x00, 0x31, 0x00, 0x81])),
     )
   })
 
   it('stores a repeated key once and refers to it by index', async () => {
-    const bytes = await write({ items: [{ id: 1 }, { id: 2 }, { id: 3 }] })
-
     deepStrictEqual(
-      [...bytes.subarray(0, -4)],
+      structure(await write({ items: [{ id: 1 }, { id: 2 }, { id: 3 }] })),
       // prettier-ignore
       [
-        0x42, 0x4a, 0x53, 0x01,
-        0x02, 0x0a, ...new TextEncoder().encode('items'), 0x04, 0x69, 0x64,
+        0x02, 0x0a, ...text('items'), 0x04, ...text('id'),
+        0x00,
         0x31, 0x00,
         0x23,
         0x31, 0x01, 0x81,
@@ -54,9 +57,21 @@ describe('write', () => {
   })
 
   it('flags a UTF-16 key in its length', async () => {
-    const bytes = await write({ 中文: 0 })
+    deepStrictEqual(structure(await write({ 中文: 0 })).slice(0, 6), [1, 5, 0x2d, 0x4e, 0x87, 0x65])
+  })
 
-    deepStrictEqual([...bytes.subarray(4, 10)], [0x01, 0x05, 0x2d, 0x4e, 0x87, 0x65])
+  it('deflates a structure when that is smaller', async () => {
+    const bytes = await write({ text: 'the same words, '.repeat(20) })
+
+    strictEqual(parse(bytes).blocks[0]!.method, Method.Deflate)
+    ok(bytes.byteLength < 100)
+  })
+
+  it('stores a structure deflate would not shrink, or under 64 bytes', async () => {
+    const random = Array.from({ length: 20 }, () => Math.random())
+
+    strictEqual(parse(await write({ random })).blocks[0]!.method, Method.Stored)
+    strictEqual(parse(await write({ a: 'x'.repeat(40) })).blocks[0]!.method, Method.Stored)
   })
 
   it('refuses a root that is not a plain object', async () => {
@@ -167,9 +182,9 @@ describe('string references', () => {
     deepStrictEqual(await encode(['alpha', 'beta', 'alpha', 'beta']), [
       0x24,
       0x45,
-      ...new TextEncoder().encode('alpha'),
+      ...text('alpha'),
       0x44,
-      ...new TextEncoder().encode('beta'),
+      ...text('beta'),
       Tag.StringRef,
       0,
       Tag.StringRef,
@@ -197,15 +212,11 @@ describe('string references', () => {
   })
 
   it('does not share keys with values', async () => {
-    const name = [...new TextEncoder().encode('name')]
-
-    deepStrictEqual(
-      [...(await write({ name: 'name' })).subarray(4, -4)],
-      [
-        ...[0x01, 0x08, ...name], // dictionary
-        ...[0x31, 0x00, 0x44, ...name], // { [0]: 'name' }, inline
-      ],
-    )
+    deepStrictEqual(structure(await write({ name: 'name' })), [
+      ...[0x01, 0x08, ...text('name')], // dictionary
+      0x00, // no payloads
+      ...[0x31, 0x00, 0x44, ...text('name')], // { [0]: 'name' }, inline
+    ])
   })
 
   /**
@@ -221,7 +232,7 @@ describe('string references', () => {
       ...[0x42, 0x61, 0x62], // 'ab', index 128
       ...[0x42, 0x61, 0x62], // 'ab' again, index 129: a reference would be three bytes too
       0x4d,
-      ...new TextEncoder().encode('longer string'), // index 130, not 129
+      ...text('longer string'), // index 130, not 129
       ...[Tag.StringRef, 0x82, 0x01],
     ])
     deepStrictEqual((await read(await write({ v: value }))).v, value)
@@ -238,9 +249,9 @@ describe('containers', () => {
     /** Root of a record of `count` one-letter keys, after a dictionary of 1 + 2 × count bytes. */
     const root = async (count: number) => {
       const keys = Array.from({ length: count }, (_, i) => [String.fromCharCode(0x61 + i), i])
-      const offset = 5 + count * 2
+      const offset = 2 + count * 2
 
-      return [...(await write(Object.fromEntries(keys))).subarray(offset, offset + 2)]
+      return structure(await write(Object.fromEntries(keys))).slice(offset, offset + 2)
     }
 
     deepStrictEqual(await root(15), [0x3f, 0x00])
@@ -258,136 +269,271 @@ describe('containers', () => {
     // eslint-disable-next-line no-sparse-arrays
     deepStrictEqual(await encode([undefined, () => {}, Symbol(), , 1]), [0x25, 0, 0, 0, 0, 0x81])
   })
+})
 
-  it('refuses a cycle', async () => {
+describe('references', () => {
+  it('writes a repeated object once and refers to it by index after', async () => {
+    const shared = { x: 1 }
+
+    deepStrictEqual(structure(await write({ a: shared, b: shared })), [
+      ...[0x03, 0x02, 0x61, 0x02, 0x78, 0x02, 0x62],
+      0x00,
+      ...[0x32, 0x00, 0x31, 0x01, 0x81, 0x02, Tag.Ref, 0x01],
+    ])
+  })
+
+  it('writes equal but distinct objects twice', async () => {
+    ok(!structure(await write({ a: { x: 1 }, b: { x: 1 } })).includes(Tag.Ref))
+  })
+
+  it('closes a cycle with a reference', async () => {
     const record: BJSRecord = { list: [] }
     ;(record.list as unknown[]).push(record)
 
-    await rejects(write(record), {
+    deepStrictEqual(structure(await write(record)).slice(-5), [0x31, 0x00, 0x21, Tag.Ref, 0x00])
+  })
+
+  // A reference keeps the identity; writing the empty array again would read back as another one.
+  it('refers to a repeated object even when writing it again would be shorter', async () => {
+    const empty: never[] = []
+
+    deepStrictEqual(await encode([empty, empty]), [0x22, 0x20, Tag.Ref, 0x02])
+  })
+
+  it('numbers dates, maps and sets as it does arrays and records', async () => {
+    const map = new Map()
+
+    deepStrictEqual(await encode([new Date(0), new Set(), map, map]), [
+      ...[0x24, Tag.Date, 0x80, Tag.Set, 0x00, Tag.Map, 0x00],
+      ...[Tag.Ref, 0x04],
+    ])
+  })
+
+  it('stores a binary value referenced twice as one payload', async () => {
+    const shared = new Float32Array(4)
+
+    deepStrictEqual(structure(await write({ a: shared, b: shared }, { pack: false })).slice(-7), [
+      ...[0x32, 0x00, Tag.Binary, 0x00, 0x01, Tag.Binary, 0x00],
+    ])
+  })
+})
+
+describe('built-in types', () => {
+  it('stores a date as its time', async () => {
+    deepStrictEqual(await encode(new Date(0)), [Tag.Date, 0x80])
+    deepStrictEqual(await encode(new Date(NaN)), [Tag.Date, Tag.Float16, 0x00, 0x7e])
+    deepStrictEqual((await encode(new Date(1.7e12))).slice(0, 2), [Tag.Date, Tag.Float64])
+  })
+
+  it('stores a map as its entries and a set as its values', async () => {
+    deepStrictEqual(await encode(new Map([['ab', 1]])), [Tag.Map, 1, 0x42, 0x61, 0x62, 0x81])
+    deepStrictEqual(await encode(new Set([1, 2])), [Tag.Set, 2, 0x81, 0x82])
+  })
+
+  it('writes undefined in a map or a set as null', async () => {
+    deepStrictEqual(await encode(new Map([[undefined, undefined]])), [Tag.Map, 1, 0x00, 0x00])
+    deepStrictEqual(await encode(new Set([undefined])), [Tag.Set, 1, 0x00])
+  })
+
+  it('refuses any other object, naming where it was', async () => {
+    class Mesh {}
+
+    await rejects(write({ mesh: { created: new Mesh() as never } }), {
       name: 'TypeError',
-      message: /Circular reference at \$\.list\[0\]/,
+      message: /Mesh at \$\.mesh\.created: register an extension/,
     })
-  })
-
-  it('writes a shared, acyclic reference twice', async () => {
-    const shared = { x: 1 }
-
-    deepStrictEqual(
-      await write({ a: shared, b: shared }),
-      await write({ a: { x: 1 }, b: { x: 1 } }),
-    )
-  })
-
-  it('refuses an object with a prototype, naming where it was', async () => {
-    await rejects(write({ mesh: { created: new Date() as never } }), {
+    await rejects(write({ v: [new Map([[1, /x/]])] as never }), {
       name: 'TypeError',
-      message: /Date at \$\.mesh\.created/,
+      message: /RegExp at \$\.v\[0\]\[0\]/,
     })
   })
 })
 
-describe('binary', () => {
-  it('stores a typed array as kind, length and bytes', async () => {
-    deepStrictEqual(await encode(Uint16Array.of(1, 2)), [Tag.Binary, Kind.Uint16, 4, 1, 0, 2, 0])
+describe('extensions', () => {
+  class Point {
+    constructor(
+      readonly x: number,
+      readonly y: number,
+    ) {}
+  }
+
+  const point: Extension<Point> = {
+    type: 5,
+    is: (value) => value instanceof Point,
+    encode: ({ x, y }) => [x, y],
+    decode: (value) => new Point(...(value as [number, number])),
+  }
+
+  it('stores a value as its type and what it encodes to', async () => {
+    deepStrictEqual(await encode(new Point(1, 2), { extensions: [point] }), [
+      ...[Tag.Extension, 5, 0x22, 0x81, 0x82],
+    ])
+  })
+
+  it('takes over a built-in type', async () => {
+    const date: Extension<Date> = {
+      type: 0,
+      is: (value) => value instanceof Date,
+      encode: (value) => value.toISOString().slice(0, 4),
+      decode: (value) => new Date(value as string),
+    }
+
+    deepStrictEqual(await encode(new Date(0), { extensions: [date] }), [
+      ...[Tag.Extension, 0, 0x44, ...text('1970')],
+    ])
+  })
+
+  it('refers to an extension value met again', async () => {
+    const shared = new Point(1, 2)
+
+    deepStrictEqual((await encode([shared, shared], { extensions: [point] })).slice(-2), [
+      ...[Tag.Ref, 0x02],
+    ])
+  })
+
+  // The reader cannot hand out a value before decoding it, and decoding needs what it encoded to.
+  it('refuses a cycle back through an extension value', async () => {
+    class Box {
+      value: unknown
+    }
+
+    const box = new Box()
+    box.value = [box]
+
+    const extension: Extension<Box> = {
+      type: 0,
+      is: (value) => value instanceof Box,
+      encode: (value) => value.value,
+      decode: () => new Box(),
+    }
+
+    await rejects(write({ box }, { extensions: [extension] }), {
+      name: 'TypeError',
+      message: /extension value at \$\.box\[0\]/,
+    })
+  })
+
+  it('refuses a type that is not a non-negative integer, or is taken twice', async () => {
+    for (const types of [[-1], [1.5], [3, 3]])
+      await rejects(
+        write({}, { extensions: types.map((type) => ({ ...point, type })) }),
+        RangeError,
+        `${types}`,
+      )
+  })
+})
+
+describe('dictionary', () => {
+  const dictionary = { keys: ['name'], strings: ['mesh'] }
+
+  it('writes preset keys and strings by index, and the dictionary’s checksum', async () => {
+    const id = crc32(Uint8Array.of(1, 8, ...text('name'), 1, 8, ...text('mesh')))
+    const checksum = new Uint8Array(Uint32Array.of(id).buffer)
+
+    deepStrictEqual(
+      await write({ name: 'mesh' }, { dictionary }),
+      seal(
+        ...[0x42, 0x4a, 0x53, 0x01, 0x01, ...checksum],
+        ...stored([0x00, 0x00, 0x31, 0x00, Tag.StringRef, 0x00]),
+      ),
+    )
+  })
+
+  it('numbers new keys after every preset one, repeats included', async () => {
+    deepStrictEqual(structure(await write({ b: 1 }, { dictionary: { keys: ['a', 'a'] } })), [
+      ...[0x01, 0x02, 0x62, 0x00, 0x31, 0x02, 0x81],
+    ])
+  })
+})
+
+describe('payloads', () => {
+  it('stores a payload as a descriptor in the structure and its bytes in a block', async () => {
+    const parsed = parse(await write({ v: Uint16Array.of(1, 2) }, { pack: false }))
+
+    deepStrictEqual(parsed.blocks, [
+      {
+        method: Method.Stored,
+        bytes: [0x01, 0x02, 0x76, 0x01, Kind.Uint16, 0x00, 0x00, 0x04, 0x31, 0, Tag.Binary, 0],
+      },
+      { method: Method.Stored, bytes: [1, 0, 2, 0] },
+    ])
   })
 
   it('stores only the range of a view', async () => {
     const bytes = Uint8Array.of(9, 1, 2, 9)
 
-    deepStrictEqual(await encode(bytes.subarray(1, 3)), [Tag.Binary, Kind.Uint8, 2, 1, 2])
-    deepStrictEqual(await encode(new DataView(bytes.buffer, 1, 2)), [
-      Tag.Binary,
-      Kind.DataView,
-      2,
-      1,
-      2,
-    ])
+    for (const value of [bytes.subarray(1, 3), new DataView(bytes.buffer, 1, 2)])
+      deepStrictEqual(parse(await write({ value }, { pack: false })).blocks[1]!.bytes, [1, 2])
   })
 
   it('stores a subclass as what it extends', async () => {
-    deepStrictEqual(await encode(Buffer.from([1])), [Tag.Binary, Kind.Uint8, 1, 1])
+    strictEqual((await describePayload(Buffer.from([1]), { pack: false }))[0], Kind.Uint8)
   })
 
   it('stores a SharedArrayBuffer as an ArrayBuffer', async () => {
-    deepStrictEqual(await encode(new SharedArrayBuffer(1)), [Tag.Binary, Kind.ArrayBuffer, 1, 0])
+    const value = new SharedArrayBuffer(1)
+
+    strictEqual((await describePayload(value, { pack: false }))[0], Kind.ArrayBuffer)
   })
 })
 
 describe('packing', () => {
-  /** Header of a payload: tag, kind, then for a packed one its filter flags and stride. */
-  const head = async (value: Binary, options?: Parameters<typeof write>[1]) =>
-    (await encode(value, options)).slice(0, 4)
-
   const zeros = (constructor: new (length: number) => Binary, length = 1024) =>
     new constructor(length)
 
   it('chooses the filter by kind', async () => {
-    deepStrictEqual(await head(zeros(Float32Array)), [Tag.Packed, Kind.Float32, 0x02, 1])
-    deepStrictEqual(await head(zeros(Uint32Array)), [Tag.Packed, Kind.Uint32, 0x03, 1])
-    deepStrictEqual(await head(zeros(Uint8ClampedArray)), [Tag.Packed, Kind.Uint8Clamped, 0x01, 4])
-    deepStrictEqual(await head(zeros(Uint8Array)), [Tag.Packed, Kind.Uint8, 0x00, 1])
-    deepStrictEqual(await head(new ArrayBuffer(1024)), [Tag.Packed, Kind.ArrayBuffer, 0x00, 1])
+    deepStrictEqual(await describePayload(zeros(Float32Array)), [12, 0x02, 0, 0x80, 0x20])
+    deepStrictEqual(await describePayload(zeros(Uint32Array)), [8, 0x03, 1, 0, 0x80, 0x20])
+    deepStrictEqual(await describePayload(zeros(Uint8ClampedArray)), [4, 0x01, 4, 0, 0x80, 0x08])
+    deepStrictEqual(await describePayload(zeros(Uint8Array)), [3, 0x00, 0, 0x80, 0x08])
+    deepStrictEqual(await describePayload(new ArrayBuffer(1024)), [0, 0x00, 0, 0x80, 0x08])
   })
 
-  it('leaves a payload under minPackLength raw', async () => {
-    deepStrictEqual((await head(new Uint8Array(63))).slice(0, 3), [Tag.Binary, Kind.Uint8, 63])
-    deepStrictEqual(await head(new Uint8Array(64)), [Tag.Packed, Kind.Uint8, 0x00, 1])
-    deepStrictEqual(await head(new Uint8Array(32), { minPackLength: 16 }), [
-      Tag.Packed,
-      Kind.Uint8,
-      0x00,
-      1,
-    ])
+  it('deflates a block of 64 bytes or more when that is smaller', async () => {
+    const method = async (value: Binary) => parse(await write({ value })).blocks[1]!.method
+
+    strictEqual(await method(new Uint8Array(63)), Method.Stored)
+    strictEqual(await method(new Uint8Array(64)), Method.Deflate)
+    strictEqual(await method(crypto.getRandomValues(new Uint8Array(4096))), Method.Stored)
   })
 
-  it('leaves everything raw when packing is off', async () => {
-    deepStrictEqual((await head(zeros(Float32Array), { pack: false })).slice(0, 2), [
-      Tag.Binary,
-      Kind.Float32,
-    ])
+  it('stores everything raw when packing is off', async () => {
+    const { blocks } = parse(await write({ v: zeros(Float32Array) }, { pack: false }))
+
+    deepStrictEqual(blocks[0]!.bytes.slice(4, 6), [Kind.Float32, 0x00])
+    strictEqual(blocks[1]!.method, Method.Stored)
   })
 
-  it('stores a payload raw when packing would not make it smaller', async () => {
-    const random = crypto.getRandomValues(new Uint8Array(4096))
-
-    deepStrictEqual((await head(random)).slice(0, 2), [Tag.Binary, Kind.Uint8])
-  })
-
-  it('asks the callback with the value and its path', async () => {
+  it('asks the callback once a payload, with the value and its path', async () => {
     const calls: [Binary, Path][] = []
     const positions = new Float32Array(4)
 
     await write(
-      { mesh: { buffers: [positions] } },
+      { mesh: { buffers: [positions, positions] } },
       { pack: (value, path) => void calls.push([value, path]) },
     )
     deepStrictEqual(calls, [[positions, ['mesh', 'buffers', 0]]])
   })
 
-  it('uses the filter the callback returns, whatever the size', async () => {
+  it('uses the filter the callback returns', async () => {
     deepStrictEqual(
-      await head(new Float32Array(9), { pack: () => ({ stride: 3, shuffle: 'record' }) }),
-      [Tag.Packed, Kind.Float32, 0x04, 3],
+      await describePayload(new Float32Array(9), {
+        pack: () => ({ stride: 3, shuffle: 'record' }),
+      }),
+      [12, 0x04, 3, 0, 36],
     )
     deepStrictEqual(
-      await head(new Int16Array(300), { pack: () => ({ stride: 300, delta: true }) }),
-      [Tag.Packed, Kind.Int16, 0x01, 0xac],
+      await describePayload(new Int16Array(300), { pack: () => ({ stride: 300, delta: true }) }),
+      [5, 0x01, 0xac, 0x02, 0, 0xd8, 0x04],
     )
   })
 
-  it('uses the default filter for true, whatever the size', async () => {
-    deepStrictEqual(await head(new Uint16Array(16), { pack: () => true }), [
-      Tag.Packed,
-      Kind.Uint16,
-      0x03,
-      1,
+  it('uses the default filter for true, and stores raw for false', async () => {
+    deepStrictEqual(await describePayload(new Uint16Array(16), { pack: () => true }), [
+      ...[6, 0x03, 1, 0, 32],
     ])
-  })
-
-  it('stores raw for false', async () => {
-    deepStrictEqual((await head(zeros(Uint16Array), { pack: () => false })).slice(0, 2), [
-      Tag.Binary,
-      Kind.Uint16,
+    deepStrictEqual(await describePayload(new Uint16Array(16), { pack: () => false }), [
+      ...[6, 0x00, 0, 32],
     ])
   })
 
@@ -397,6 +543,99 @@ describe('packing', () => {
       write({ v: new Float32Array(8) }, { pack: () => ({ stride: 3, shuffle: 'record' }) }),
       RangeError,
     )
+  })
+
+  describe('filter search', () => {
+    // A triangle strip of a 64 × 64 grid, written out as a list.
+    const indices: number[] = []
+
+    for (let row = 0; row < 63; row++)
+      for (let column = 0; column < 63; column++) {
+        const a = row * 64 + column
+        indices.push(a, a + 64, a + 1, a + 1, a + 64, a + 65)
+      }
+
+    const buffer = Uint32Array.from(indices)
+
+    it('keeps whichever of the listed filters compresses smallest', async () => {
+      for (const filters of [
+        [{}, { delta: true, shuffle: 'element' }],
+        [{ delta: true, shuffle: 'element' }, {}],
+      ] as const)
+        strictEqual((await describePayload(buffer, { pack: () => filters }))[1], 0x03)
+    })
+
+    it('stores raw for an empty list', async () => {
+      strictEqual((await describePayload(buffer, { pack: () => [] }))[1], 0x00)
+      strictEqual(
+        parse(await write({ buffer }, { pack: () => [] })).blocks[1]!.method,
+        Method.Stored,
+      )
+    })
+
+    it('tries the candidates for the kind when asked to search', async () => {
+      const random = crypto.getRandomValues(new Uint8Array(1023))
+      const repeated = new Float32Array(
+        new Uint8Array(16384).map((_, i) => random[i % 1023]!).buffer,
+      )
+      const size = async (options: WriteOptions) => (await write({ repeated }, options)).byteLength
+      const searched = await size({ search: true })
+
+      strictEqual((await describePayload(buffer, { search: true }))[1], 0x03)
+      ok(searched <= (await size({})), 'no larger than the default')
+      ok(searched <= (await size({ pack: () => ({}) })), 'no larger than plain deflate')
+    })
+  })
+
+  describe('blocks', () => {
+    /** The blocks of `{ v: [...] }`, once it is known to read back. */
+    const layout = async (values: Binary[], options?: WriteOptions) => {
+      const bytes = await write({ v: values }, options)
+      const result = await read(bytes)
+
+      deepStrictEqual(result.v, values)
+      return parse(bytes)
+    }
+
+    it('shares a block between small payloads of one kind and filter', async () => {
+      const values = [new Float32Array(16), new Float32Array(16), new Uint16Array(16)]
+      const { blocks } = await layout([...values, new Float32Array(16)])
+
+      strictEqual(blocks.length, 3)
+      deepStrictEqual(blocks[0]!.bytes.slice(4, 4 + 4 * 4), [
+        ...[12, 0x02, 0, 64],
+        ...[12, 0x02, 0, 64],
+        ...[6, 0x03, 1, 1, 32],
+        ...[12, 0x02, 0],
+      ])
+    })
+
+    it('gives a payload of 32 KB or more a block of its own', async () => {
+      strictEqual((await layout([new Float32Array(8192), new Float32Array(8192)])).blocks.length, 3)
+      strictEqual((await layout([new Float32Array(8191), new Float32Array(8191)])).blocks.length, 2)
+    })
+
+    it('starts another shared block past 1 MB', async () => {
+      const values = Array.from({ length: 40 }, () => new Float32Array(7680))
+
+      strictEqual((await layout(values)).blocks.length, 3)
+    })
+
+    it('shares a stored block between raw payloads', async () => {
+      const { blocks } = await layout([new Float32Array(16), new Uint8Array(4)], { pack: false })
+
+      deepStrictEqual(
+        blocks.map(({ method }) => method),
+        [Method.Stored, Method.Stored],
+      )
+    })
+
+    it('compresses many small payloads together', async () => {
+      const values = Array.from({ length: 200 }, (_, i) => Float32Array.of(i % 7, 0.5, 0.25, 1))
+      const { byteLength } = await write({ values })
+
+      ok(byteLength < 200 * 16 * 0.2, `${byteLength} of ${200 * 16}`)
+    })
   })
 
   describe('beats plain deflate', () => {

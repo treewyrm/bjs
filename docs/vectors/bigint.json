@@ -1,0 +1,34 @@
+{
+  "description": "Bigints in the variable, signed 64-bit and unsigned 64-bit tags.",
+  "value": {
+    "values": [
+      {
+        "$bigint": "0"
+      },
+      {
+        "$bigint": "-1"
+      },
+      {
+        "$bigint": "128"
+      },
+      {
+        "$bigint": "-129"
+      },
+      {
+        "$bigint": "140737488355328"
+      },
+      {
+        "$bigint": "-9223372036854775808"
+      },
+      {
+        "$bigint": "18446744073709551615"
+      },
+      {
+        "$bigint": "18446744073709551616"
+      },
+      {
+        "$bigint": "-717897987691852588770249"
+      }
+    ]
+  }
+}

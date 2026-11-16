@@ -30,11 +30,27 @@ export enum Tag {
   String16 = 0x10,
   Array = 0x11,
   Record = 0x12,
+
+  /** A binary value, by its index in the payload table. */
   Binary = 0x13,
-  Packed = 0x14,
+
+  /** An object already written, by its index in the object table. */
+  Ref = 0x14,
 
   /** A string value already written, by its index in the string table. */
   StringRef = 0x15,
+
+  /** A `Date`: one number value, milliseconds since the epoch. */
+  Date = 0x16,
+
+  /** A `Map`: a count, then that many key and value pairs. */
+  Map = 0x17,
+
+  /** A `Set`: a count, then that many values. */
+  Set = 0x18,
+
+  /** A value of a registered {@link Extension}: its type, then the value it encodes to. */
+  Extension = 0x19,
 
   /** `0x20`–`0x2f`: array of 0–15 items, count in the low nibble. */
   FixArray = 0x20,
@@ -52,7 +68,15 @@ export enum Tag {
   PositiveFixInt = 0x80,
 }
 
-/** Binary payload kind, the byte after a {@link Tag.Binary} or {@link Tag.Packed} tag. */
+/** How a block is stored. */
+export enum Method {
+  Stored = 0,
+
+  /** Raw deflate, RFC 1951. */
+  Deflate = 1,
+}
+
+/** Binary payload kind, the first byte of a payload descriptor. */
 export enum Kind {
   ArrayBuffer = 0,
   DataView = 1,
@@ -87,9 +111,14 @@ export type TypedArray =
 /** Raw bytes in any of the shapes the format stores. */
 export type Binary = ArrayBufferLike | DataView | TypedArray
 
-export type BJSValue = null | boolean | number | bigint | string | Binary | BJSArray | BJSRecord
+export type BJSValue =
+  null | boolean | number | bigint | string | Binary | Date | BJSArray | BJSRecord | BJSMap | BJSSet
 
 export type BJSArray = BJSValue[]
+
+export type BJSMap = Map<BJSValue, BJSValue>
+
+export type BJSSet = Set<BJSValue>
 
 /**
  * A record. `undefined` is accepted on write and skipped, as `JSON.stringify` skips it, so that an
@@ -120,29 +149,75 @@ export interface Filter {
   shuffle?: 'element' | 'record'
 }
 
-/** Key or index path from the root record to a value. */
+/** Key or index path from the root record to a value. A `Map` or `Set` entry is its position. */
 export type Path = readonly (string | number)[]
 
 /**
  * Per-payload compression choice.
- * - `undefined` — default: heuristic filter, only for payloads at least `minPackLength` long.
- * - `true` — heuristic filter regardless of size.
+ * - `undefined` or `true` — the default filter for the type, or with `search` its candidates.
  * - `false` — store raw.
- * - a {@link Filter} — that filter regardless of size.
+ * - a {@link Filter} — that filter.
+ * - a list of filters — try each and keep whichever compresses the payload smallest.
  *
- * Whatever the choice, a payload is stored packed only when that is strictly smaller.
+ * It is asked once per payload: a binary value referenced again is the same payload.
  */
-export type PackCallback = (value: Binary, path: Path) => Filter | boolean | undefined
+export type PackCallback = (
+  value: Binary,
+  path: Path,
+) => Filter | readonly Filter[] | boolean | undefined
+
+/**
+ * A type the format does not know, stored as a value it does.
+ *
+ * `type` is the number written into the document; reader and writer must agree on it. `encode` may
+ * return anything storable, other extension values included. A value is matched against
+ * extensions after arrays and plain objects and before `Map`, `Set` and `Date`, so an extension can
+ * take over those three.
+ *
+ * A reader calls `decode` once the encoded value has been read whole. A reference cycle back
+ * through an extension value can therefore not be stored: the writer refuses it.
+ */
+export interface Extension<T extends object = object> {
+  type: number
+  is(value: object): value is T
+  encode(value: T): unknown
+  decode(value: BJSValue): T
+}
+
+/**
+ * Keys and string values agreed on beforehand, so that a document using them carries an index
+ * instead of the text. Worth it for many small messages of the same shape. Reader and writer must
+ * hold the same one: a document records a checksum of it and is refused by any other.
+ */
+export interface Dictionary {
+  keys?: readonly string[]
+  strings?: readonly string[]
+}
 
 export interface WriteOptions {
   /** `false` stores every payload raw; a function chooses per payload. Default `true`. */
   pack?: boolean | PackCallback
 
-  /** Smallest payload, in bytes, the default policy tries to pack. Default 64. */
-  minPackLength?: number
+  /**
+   * Whether the default for a type tries several filters and keeps the smallest, rather than
+   * taking a fixed one. Slower to write by a deflate per candidate. Default `false`.
+   */
+  search?: boolean
+
+  /** Types to store beyond the built-in ones. */
+  extensions?: readonly Extension<any>[]
+
+  /** Preset keys and strings. */
+  dictionary?: Dictionary
 }
 
 export interface ReadOptions {
-  /** Deepest nesting of arrays and records accepted. Default 256. */
+  /** Deepest nesting of arrays, records, maps, sets and extension values. Default 256. */
   maxDepth?: number
+
+  /** Types to decode beyond the built-in ones: the writer's, by `type`. */
+  extensions?: readonly Extension<any>[]
+
+  /** The writer's preset keys and strings, if it used any. */
+  dictionary?: Dictionary
 }

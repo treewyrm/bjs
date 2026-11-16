@@ -1,0 +1,28 @@
+{
+  "description": "The object table: a shared record, a cycle to the root, an array holding itself.",
+  "value": {
+    "a": {
+      "name": "shared"
+    },
+    "b": {
+      "$ref": [
+        "a"
+      ]
+    },
+    "list": [
+      {
+        "$ref": [
+          "a"
+        ]
+      },
+      {
+        "$ref": [
+          "list"
+        ]
+      }
+    ],
+    "self": {
+      "$ref": []
+    }
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "description": "A structure large and repetitive enough to be deflated.",
+  "value": {
+    "lines": [
+      "line 0 of the same text",
+      "line 1 of the same text",
+      "line 2 of the same text",
+      "line 3 of the same text",
+      "line 4 of the same text",
+      "line 0 of the same text",
+      "line 1 of the same text",
+      "line 2 of the same text",
+      "line 3 of the same text",
+      "line 4 of the same text",
+      "line 0 of the same text",
+      "line 1 of the same text",
+      "line 2 of the same text",
+      "line 3 of the same text",
+      "line 4 of the same text",
+      "line 0 of the same text",
+      "line 1 of the same text",
+      "line 2 of the same text",
+      "line 3 of the same text",
+      "line 4 of the same text",
+      "line 0 of the same text",
+      "line 1 of the same text",
+      "line 2 of the same text",
+      "line 3 of the same text",
+      "line 4 of the same text",
+      "line 0 of the same text",
+      "line 1 of the same text",
+      "line 2 of the same text",
+      "line 3 of the same text",
+      "line 4 of the same text"
+    ]
+  }
+}

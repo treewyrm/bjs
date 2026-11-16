@@ -1,0 +1,47 @@
+{
+  "description": "Date (valid and invalid), a Map with non-string keys that holds itself, and a Set.",
+  "value": {
+    "dates": [
+      {
+        "$date": 0
+      },
+      {
+        "$date": 1700000000000
+      },
+      {
+        "$date": {
+          "$number": "NaN"
+        }
+      }
+    ],
+    "map": {
+      "$map": [
+        [
+          1,
+          "one"
+        ],
+        [
+          {
+            "key": true
+          },
+          null
+        ],
+        [
+          "self",
+          {
+            "$ref": [
+              "map"
+            ]
+          }
+        ]
+      ]
+    },
+    "set": {
+      "$set": [
+        "a",
+        1,
+        false
+      ]
+    }
+  }
+}

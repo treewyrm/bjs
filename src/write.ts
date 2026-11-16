@@ -2,10 +2,14 @@ import { getKind, getWidth, toBytes } from './binary.js'
 import BufferView, { getVarintLength } from './bufferview.js'
 import { deflate } from './compression.js'
 import crc32 from './crc32.js'
+import { DICTIONARY, getDictionaryId, writeKey } from './dictionary.js'
+import { getExtensions } from './extension.js'
 import {
   applyFilter,
   encodeFilter,
+  getCandidates,
   getFilter,
+  isStrided,
   type ResolvedFilter,
   resolveFilter,
 } from './filter.js'
@@ -13,16 +17,27 @@ import { encodeString, MIN_SHARED_LENGTH } from './string.js'
 import {
   type Binary,
   type BJSRecord,
+  type Extension,
+  type Filter,
   Kind,
   MAGIC,
-  type PackCallback,
+  Method,
   Tag,
   VERSION,
   type WriteOptions,
 } from './types.js'
 
-/** Default {@link WriteOptions.minPackLength}: below it, deflate's own overhead rarely pays. */
-const MIN_PACK_LENGTH = 64
+/** Smallest block worth trying to deflate: below it, deflate's own overhead rarely pays. */
+const MIN_DEFLATE_LENGTH = 64
+
+/**
+ * Payloads at least this long get a block of their own. Deflate looks back only 32 KB, so sharing
+ * a block gains a large payload nothing, and a block of its own compresses in parallel.
+ */
+const SOLID_LENGTH = 0x8000
+
+/** Largest block that smaller payloads share before another is started. */
+const BLOCK_LENGTH = 0x100000
 
 /** Largest count a {@link Tag.FixArray} or {@link Tag.FixRecord} holds. */
 const FIX_COUNT = 0x0f
@@ -39,10 +54,27 @@ const BIGINT_LENGTH = 6
 const MIN_INT64 = -(2n ** 63n)
 const MAX_UINT64 = 2n ** 64n - 1n
 
-/** A payload whose bytes are not known until its compression settles, and where they go. */
-interface Insertion {
-  offset: number
-  bytes: Promise<Uint8Array>
+/** A binary value met in the document, and the filters it may be stored with. */
+interface Payload {
+  kind: Kind
+  bytes: Uint8Array
+
+  /** Candidates; with none, the payload is stored raw. */
+  filters: ResolvedFilter[]
+}
+
+/** A payload ready to go into a block: the filter chosen for it and the bytes it filtered to. */
+interface Prepared {
+  kind: Kind
+  filter: ResolvedFilter | undefined
+  bytes: Uint8Array
+}
+
+/** Payloads sharing one block, in payload order. */
+interface Block {
+  deflate: boolean
+  parts: Uint8Array[]
+  byteLength: number
 }
 
 /** Whether a value is skipped in a record and written as `null` in an array, as JSON does. */
@@ -51,8 +83,8 @@ const isSkipped = (value: unknown): boolean =>
 
 /**
  * Whether an object is stored as a record: a plain object only. Anything with a prototype of its
- * own — a `Date`, a `Map`, a class instance — would not read back as what it was, so it is
- * refused rather than flattened into its fields.
+ * own would not read back as what it was, so it must be an extension or a built-in type, and is
+ * refused otherwise rather than flattened into its fields.
  */
 export function isRecord(value: unknown): value is BJSRecord {
   if (typeof value !== 'object' || value === null) return false
@@ -65,64 +97,177 @@ export function isRecord(value: unknown): value is BJSRecord {
 const formatPath = (path: readonly (string | number)[]): string =>
   path.reduce<string>((text, key) => text + (typeof key === 'number' ? `[${key}]` : `.${key}`), '$')
 
-const writeRaw = (view: BufferView, kind: Kind, bytes: Uint8Array): BufferView =>
-  view.writeUint8(Tag.Binary).writeUint8(kind).writeVarint(bytes.byteLength).writeBytes(bytes)
+/** Concatenates parts, without copying a single one. */
+function join(parts: readonly Uint8Array[]): Uint8Array {
+  if (parts.length === 1) return parts[0]!
 
-/**
- * Encodes a payload packed, or raw if packing did not make it smaller.
- *
- * The filter runs before the first `await`, so it copies the caller's bytes synchronously; only
- * the raw fallback reads them after compression settles.
- */
-async function pack(kind: Kind, bytes: Uint8Array, filter: ResolvedFilter): Promise<Uint8Array> {
-  const packed = await deflate(applyFilter(bytes, getWidth(kind), filter))
-  const { byteLength } = bytes
+  const result = new Uint8Array(parts.reduce((total, { byteLength }) => total + byteLength, 0))
+  let offset = 0
 
-  const packedSize =
-    3 +
-    getVarintLength(filter.stride) +
-    getVarintLength(byteLength) +
-    getVarintLength(packed.byteLength) +
-    packed.byteLength
-  const rawSize = 2 + getVarintLength(byteLength) + byteLength
+  for (const part of parts) {
+    result.set(part, offset)
+    offset += part.byteLength
+  }
 
-  if (packedSize >= rawSize) return writeRaw(BufferView.allocate(rawSize), kind, bytes).bytes
-
-  return BufferView.allocate(packedSize)
-    .writeUint8(Tag.Packed)
-    .writeUint8(kind)
-    .writeUint8(encodeFilter(filter))
-    .writeVarint(filter.stride)
-    .writeVarint(byteLength)
-    .writeVarint(packed.byteLength)
-    .writeBytes(packed).bytes
+  return result
 }
 
 /**
- * One synchronous pass over the tree. Keys are numbered in the order they are first met, and every
- * payload chosen for packing is left as a hole in the body, with its compression already running.
+ * Chooses a filter for payloads that will be compressed together, and filters them. One filter is
+ * taken as it is. Several are each tried on all the payloads joined, as they will be stored, and
+ * the smallest result wins, the earliest on a tie.
+ */
+async function prepare(payloads: readonly Payload[]): Promise<Prepared[]> {
+  const { kind, filters } = payloads[0]!
+  const width = getWidth(kind)
+
+  if (filters.length === 0) return payloads.map(({ bytes }) => ({ kind, filter: undefined, bytes }))
+
+  const trials = filters.map((filter) =>
+    payloads.map(({ bytes }) => ({ kind, filter, bytes: applyFilter(bytes, width, filter) })),
+  )
+
+  if (trials.length === 1) return trials[0]!
+
+  const sizes = await Promise.all(
+    trials.map(async (trial) => (await deflate(join(trial.map(({ bytes }) => bytes)))).byteLength),
+  )
+  return trials[sizes.indexOf(Math.min(...sizes))]!
+}
+
+/**
+ * Prepares every payload. A large one is judged alone, since it is stored alone; small ones that
+ * would share blocks are judged together, by kind and the filters they may take. That is both
+ * the truer measure — a small payload alone is mostly deflate's overhead — and one deflate a
+ * candidate rather than one a payload.
+ */
+async function prepareAll(payloads: readonly Payload[]): Promise<Prepared[]> {
+  const result: Prepared[] = []
+  const sets = new Map<string, number[]>()
+  const jobs: Promise<void>[] = []
+
+  const settle = (indices: readonly number[]) =>
+    jobs.push(
+      prepare(indices.map((index) => payloads[index]!)).then((prepared) =>
+        prepared.forEach((value, at) => void (result[indices[at]!] = value)),
+      ),
+    )
+
+  payloads.forEach(({ kind, bytes, filters }, index) => {
+    if (filters.length < 2 || bytes.byteLength >= SOLID_LENGTH) return void settle([index])
+
+    const key = `${kind}:${JSON.stringify(filters)}`
+    const set = sets.get(key)
+
+    if (set) set.push(index)
+    else sets.set(key, [index])
+  })
+
+  sets.forEach(settle)
+  await Promise.all(jobs)
+
+  return result
+}
+
+/**
+ * Sorts payloads into blocks and returns each payload's block number.
+ *
+ * Small payloads of the same kind and filter share a block, in document order: they are most
+ * alike, and deflate finds what repeats between them. A thousand animation channels compress as
+ * one stream rather than a thousand. Raw payloads share a stored block.
+ */
+function group(prepared: readonly Prepared[], blocks: Block[]): number[] {
+  const open = new Map<string, number>()
+
+  return prepared.map(({ kind, filter, bytes: { byteLength } }) => {
+    const key = filter ? `${kind}:${encodeFilter(filter)}:${filter.stride}` : ''
+    const shared = byteLength < SOLID_LENGTH
+    let index = shared ? open.get(key) : undefined
+
+    if (index !== undefined && filter && blocks[index]!.byteLength + byteLength > BLOCK_LENGTH)
+      index = undefined
+
+    if (index === undefined) {
+      index = blocks.push({ deflate: filter !== undefined, parts: [], byteLength: 0 }) - 1
+      if (shared) open.set(key, index)
+    }
+
+    blocks[index]!.byteLength += byteLength
+    return index
+  })
+}
+
+/** A block's header and bytes: deflated when asked and strictly smaller, stored otherwise. */
+async function encodeBlock(bytes: Uint8Array, compress: boolean): Promise<Uint8Array> {
+  const { byteLength } = bytes
+
+  if (compress && byteLength >= MIN_DEFLATE_LENGTH) {
+    const packed = await deflate(bytes)
+    const storedLength = packed.byteLength
+
+    if (getVarintLength(storedLength) + storedLength < byteLength)
+      return BufferView.allocate(1 + getVarintLength(byteLength) + 8 + storedLength)
+        .writeUint8(Method.Deflate)
+        .writeVarint(byteLength)
+        .writeVarint(storedLength)
+        .writeBytes(packed).bytes
+  }
+
+  return BufferView.allocate(1 + getVarintLength(byteLength) + byteLength)
+    .writeUint8(Method.Stored)
+    .writeVarint(byteLength)
+    .writeBytes(bytes).bytes
+}
+
+/**
+ * One synchronous pass over the tree, into the structure: the root value with every binary
+ * replaced by its payload index. Keys, string values and objects are numbered as they are first
+ * met, and the reader numbers them the same way as it meets them.
  */
 class Writer {
   readonly view = BufferView.allocate(1024)
+
+  /** Index of every key, preset ones first. */
   readonly keys = new Map<string, number>()
-  readonly insertions: Insertion[] = []
+
+  /** Keys this document adds to the preset ones, in index order. */
+  readonly added: string[] = []
+
+  /** Entries in the reader's key table so far, preset ones included. */
+  keyCount: number
 
   /** First table index of every string value written inline, for {@link Tag.StringRef}. */
   readonly strings = new Map<string, number>()
 
-  /** Entries in the reader's string table so far: every inline string of the shared length. */
-  stringCount = 0
+  /** Entries in the reader's string table so far: preset strings, then every inline string of the shared length. */
+  stringCount: number
+
+  /** Index of every array, record, map, set, date and extension value, for {@link Tag.Ref}. */
+  readonly objects = new Map<object, number>()
+
+  /** Index of every binary value, in the payload table. */
+  readonly binaries = new Map<Binary, number>()
+
+  readonly payloads: Payload[] = []
+
+  /** Extension values being written, which a reference cannot reach until they are decoded. */
+  readonly extending = new Set<object>()
 
   /** Path to the value being written. */
   readonly path: (string | number)[] = []
 
-  /** Containers being written, to catch a cycle before it overflows the stack. */
-  readonly stack = new Set<object>()
+  readonly extensions: readonly Extension[]
 
-  constructor(
-    readonly pack: boolean | PackCallback,
-    readonly minPackLength: number,
-  ) {}
+  constructor(readonly options: WriteOptions) {
+    const { keys = [], strings = [] } = options.dictionary ?? {}
+
+    keys.forEach((key, index) => this.keys.has(key) || this.keys.set(key, index))
+    strings.forEach((value, index) => this.strings.has(value) || this.strings.set(value, index))
+
+    this.keyCount = keys.length
+    this.stringCount = strings.length
+    this.extensions = [...getExtensions(options.extensions ?? []).values()]
+  }
 
   write(value: unknown): void {
     const { view } = this
@@ -226,23 +371,44 @@ class Writer {
     this.stringCount++
   }
 
+  /**
+   * Writes an object, or a reference to it when it has been written before, which is what keeps
+   * shared values shared and lets a cycle end. The index is taken before the contents are written,
+   * as the reader takes it before it reads them.
+   */
   writeObject(value: object): void {
-    if (this.stack.has(value)) throw new TypeError(`Circular reference at ${formatPath(this.path)}`)
-
     const kind = getKind(value)
     if (kind !== undefined) return this.writeBinary(value as Binary, kind)
 
-    if (!Array.isArray(value) && !isRecord(value))
-      throw new TypeError(
-        `Cannot store ${value.constructor?.name ?? 'object'} at ${formatPath(this.path)}: only plain objects, arrays and binary values are records`,
-      )
+    const index = this.objects.get(value)
 
-    this.stack.add(value)
+    if (index !== undefined) {
+      if (this.extending.has(value))
+        throw new TypeError(
+          `Circular reference through an extension value at ${formatPath(this.path)}`,
+        )
 
-    if (Array.isArray(value)) this.writeArray(value)
-    else this.writeRecord(value)
+      return void this.view.writeUint8(Tag.Ref).writeVarint(index)
+    }
 
-    this.stack.delete(value)
+    this.objects.set(value, this.objects.size)
+
+    if (Array.isArray(value)) return this.writeArray(value)
+    if (isRecord(value)) return this.writeRecord(value)
+
+    const extension = this.extensions.find((extension) => extension.is(value))
+    if (extension) return this.writeExtension(value, extension)
+
+    if (value instanceof Map) return this.writeMap(value)
+    if (value instanceof Set) return this.writeSet(value)
+    if (value instanceof Date) {
+      this.view.writeUint8(Tag.Date)
+      return this.writeNumber(value.getTime())
+    }
+
+    throw new TypeError(
+      `Cannot store ${value.constructor?.name ?? 'object'} at ${formatPath(this.path)}: register an extension for it`,
+    )
   }
 
   writeCount(count: number, fix: Tag, tag: Tag): void {
@@ -250,14 +416,17 @@ class Writer {
     else this.view.writeUint8(tag).writeVarint(count)
   }
 
+  /** Writes a value at a path, for error messages and the pack callback. */
+  writeAt(key: string | number, value: unknown): void {
+    this.path.push(key)
+    this.write(value)
+    this.path.pop()
+  }
+
   writeArray(value: readonly unknown[]): void {
     this.writeCount(value.length, Tag.FixArray, Tag.Array)
 
-    for (let index = 0; index < value.length; index++) {
-      this.path.push(index)
-      this.write(value[index])
-      this.path.pop()
-    }
+    for (let index = 0; index < value.length; index++) this.writeAt(index, value[index])
   }
 
   writeRecord(value: BJSRecord): void {
@@ -267,46 +436,75 @@ class Writer {
 
     for (const key of keys) {
       let index = this.keys.get(key)
-      if (index === undefined) this.keys.set(key, (index = this.keys.size))
+
+      if (index === undefined) {
+        this.keys.set(key, (index = this.keyCount++))
+        this.added.push(key)
+      }
 
       this.view.writeVarint(index)
-      this.path.push(key)
-      this.write(value[key])
-      this.path.pop()
+      this.writeAt(key, value[key])
     }
   }
 
+  writeMap(value: ReadonlyMap<unknown, unknown>): void {
+    this.view.writeUint8(Tag.Map).writeVarint(value.size)
+
+    let index = 0
+    for (const [key, entry] of value) {
+      this.writeAt(index, key)
+      this.writeAt(index++, entry)
+    }
+  }
+
+  writeSet(value: ReadonlySet<unknown>): void {
+    this.view.writeUint8(Tag.Set).writeVarint(value.size)
+
+    let index = 0
+    for (const entry of value) this.writeAt(index++, entry)
+  }
+
+  writeExtension(value: object, extension: Extension): void {
+    this.view.writeUint8(Tag.Extension).writeVarint(extension.type)
+
+    this.extending.add(value)
+    this.write(extension.encode(value))
+    this.extending.delete(value)
+  }
+
+  /** Writes a payload index, entering the payload in the table the first time it is met. */
   writeBinary(value: Binary, kind: Kind): void {
-    const bytes = toBytes(value)
-    const filter = this.getFilter(value, kind, bytes.byteLength)
+    let index = this.binaries.get(value)
 
-    if (filter === undefined) {
-      writeRaw(this.view, kind, bytes)
-      return
+    if (index === undefined) {
+      const bytes = toBytes(value)
+
+      index = this.payloads.push({ kind, bytes, filters: this.getFilters(value, kind, bytes) }) - 1
+      this.binaries.set(value, index)
     }
 
-    const insertion = { offset: this.view.offset, bytes: pack(kind, bytes, filter) }
-
-    // Marks the rejection handled, so a throw later in this pass does not also report it unhandled.
-    insertion.bytes.catch(() => {})
-    this.insertions.push(insertion)
+    this.view.writeUint8(Tag.Binary).writeVarint(index)
   }
 
-  /** Filter to pack a payload with, or `undefined` to store it raw. See {@link PackCallback}. */
-  getFilter(value: Binary, kind: Kind, byteLength: number): ResolvedFilter | undefined {
-    const { pack, minPackLength } = this
-    if (pack === false) return
+  /** Filters a payload may be stored with; none for raw. See {@link PackCallback}. */
+  getFilters(value: Binary, kind: Kind, { byteLength }: Uint8Array): ResolvedFilter[] {
+    const { pack = true, search = false } = this.options
+    if (pack === false) return []
 
     const choice = typeof pack === 'function' ? pack(value, [...this.path]) : undefined
-    if (choice === false) return
-    if (choice === undefined && byteLength < minPackLength) return
+    if (choice === false) return []
+
+    const filters: readonly Filter[] =
+      typeof choice === 'object'
+        ? Array.isArray(choice)
+          ? choice
+          : [choice as Filter]
+        : search
+          ? getCandidates(kind)
+          : [getFilter(kind)]
 
     // Resolved here so that a bad filter throws at its path, not from inside the compression.
-    return resolveFilter(
-      typeof choice === 'object' ? choice : getFilter(kind),
-      getWidth(kind),
-      byteLength,
-    )
+    return filters.map((filter) => resolveFilter(filter, getWidth(kind), byteLength))
   }
 }
 
@@ -315,58 +513,62 @@ class Writer {
  *
  * Asynchronous because compression is: the platform's deflate is a stream. Binary values must not
  * change until the returned promise settles.
- * @param record Root record.
- * @param options Compression policy.
+ * @param record Root record: a plain object.
+ * @param options Compression, extensions and preset dictionary.
  * @returns Document bytes.
  */
 export default async function write(
-  record: BJSRecord,
+  record: object,
   options: WriteOptions = {},
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const { pack = true, minPackLength = MIN_PACK_LENGTH } = options
-
   if (!isRecord(record)) throw new TypeError('Root of a document must be a plain object')
 
-  const writer = new Writer(pack, minPackLength)
+  const writer = new Writer(options)
   writer.write(record)
 
+  const prepared = await prepareAll(writer.payloads)
+  const blocks: Block[] = []
+  const numbers = group(prepared, blocks)
+
+  const structure = BufferView.allocate(writer.view.byteLength + 64)
+  structure.writeVarint(writer.added.length)
+  for (const key of writer.added) writeKey(structure, key)
+
+  structure.writeVarint(prepared.length)
+
+  prepared.forEach(({ kind, filter, bytes }, index) => {
+    const flags = filter ? encodeFilter(filter) : 0
+
+    structure.writeUint8(kind).writeUint8(flags)
+    if (isStrided(flags)) structure.writeVarint(filter!.stride)
+    structure.writeVarint(numbers[index]!).writeVarint(bytes.byteLength)
+    blocks[numbers[index]!]!.parts.push(bytes)
+  })
+
+  structure.writeBytes(writer.view.bytes)
+
+  const encoded = await Promise.all([
+    encodeBlock(structure.bytes, true),
+    ...blocks.map((block) => encodeBlock(join(block.parts), block.deflate)),
+  ])
+
+  const { dictionary } = options
   const header = BufferView.allocate()
     .writeBytes(Uint8Array.from(MAGIC))
     .writeUint8(VERSION)
-    .writeVarint(writer.keys.size)
+    .writeUint8(dictionary ? DICTIONARY : 0)
 
-  for (const key of writer.keys.keys()) {
-    const { bytes, length, utf16 } = encodeString(key)
-    header.writeVarint(length * 2 + (utf16 ? 1 : 0)).writeBytes(bytes)
-  }
+  if (dictionary) header.writeUint32(getDictionaryId(dictionary))
 
-  const segments = await Promise.all(writer.insertions.map(({ bytes }) => bytes))
-  const body = writer.view.bytes
-
-  const result = new Uint8Array(
-    header.byteLength +
-      body.byteLength +
-      segments.reduce((total, { byteLength }) => total + byteLength, 0) +
-      Uint32Array.BYTES_PER_ELEMENT,
-  )
+  const parts = [header.bytes, ...encoded]
+  const length = parts.reduce((total, { byteLength }) => total + byteLength, 0)
+  const result = new Uint8Array(length + Uint32Array.BYTES_PER_ELEMENT)
 
   let offset = 0
-  let start = 0
-
-  const append = (bytes: Uint8Array) => {
-    result.set(bytes, offset)
-    offset += bytes.byteLength
+  for (const part of parts) {
+    result.set(part, offset)
+    offset += part.byteLength
   }
-
-  append(header.bytes)
-
-  writer.insertions.forEach(({ offset: end }, index) => {
-    append(body.subarray(start, end))
-    append(segments[index]!)
-    start = end
-  })
-
-  append(body.subarray(start))
 
   new DataView(result.buffer).setUint32(offset, crc32(result.subarray(0, offset)), true)
   return result

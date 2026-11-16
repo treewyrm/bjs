@@ -1,0 +1,32 @@
+{
+  "description": "Extension values of types 3 and 200, one repeated as a reference.",
+  "options": {
+    "extensions": [
+      3,
+      200
+    ]
+  },
+  "value": {
+    "points": [
+      {
+        "$extension": 3,
+        "value": [
+          1,
+          2
+        ]
+      },
+      {
+        "$ref": [
+          "points",
+          0
+        ]
+      }
+    ],
+    "other": {
+      "$extension": 200,
+      "value": {
+        "nested": "value"
+      }
+    }
+  }
+}

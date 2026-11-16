@@ -1,0 +1,69 @@
+{
+  "description": "Every binary kind, stored raw in one shared block; one repeated as a reference.",
+  "options": {
+    "pack": false
+  },
+  "value": {
+    "arrayBuffer": {
+      "$binary": "ArrayBuffer",
+      "hex": "010203"
+    },
+    "dataView": {
+      "$binary": "DataView",
+      "hex": "0405"
+    },
+    "int8": {
+      "$binary": "Int8Array",
+      "hex": "ff02"
+    },
+    "uint8": {
+      "$binary": "Uint8Array",
+      "hex": "ff00"
+    },
+    "clamped": {
+      "$binary": "Uint8ClampedArray",
+      "hex": "0a141e28"
+    },
+    "int16": {
+      "$binary": "Int16Array",
+      "hex": "d08a0100"
+    },
+    "uint16": {
+      "$binary": "Uint16Array",
+      "hex": "60ea"
+    },
+    "int32": {
+      "$binary": "Int32Array",
+      "hex": "00000080"
+    },
+    "uint32": {
+      "$binary": "Uint32Array",
+      "hex": "ffffffff"
+    },
+    "bigInt64": {
+      "$binary": "BigInt64Array",
+      "hex": "0000000000000080"
+    },
+    "bigUint64": {
+      "$binary": "BigUint64Array",
+      "hex": "ffffffffffffffff"
+    },
+    "float16": {
+      "$binary": "Float16Array",
+      "hex": "003800c0"
+    },
+    "float32": {
+      "$binary": "Float32Array",
+      "hex": "0000c03f000000c0"
+    },
+    "float64": {
+      "$binary": "Float64Array",
+      "hex": "182d4454fb2109400000000000000080"
+    },
+    "again": {
+      "$ref": [
+        "float32"
+      ]
+    }
+  }
+}

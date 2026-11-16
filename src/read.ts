@@ -2,14 +2,19 @@ import { fromBytes, getWidth, isKind } from './binary.js'
 import BufferView from './bufferview.js'
 import { inflate } from './compression.js'
 import crc32 from './crc32.js'
-import { decodeFilter, resolveFilter, revertFilter } from './filter.js'
+import { DICTIONARY, getDictionaryId, readKey } from './dictionary.js'
+import { getExtensions } from './extension.js'
+import { decodeFilter, isStrided, resolveFilter, revertFilter } from './filter.js'
 import { decodeUTF16, decodeUTF8, MIN_SHARED_LENGTH } from './string.js'
 import {
   type Binary,
   type BJSRecord,
   type BJSValue,
+  type Dictionary,
+  type Extension,
   Kind,
   MAGIC,
+  Method,
   type ReadOptions,
   Tag,
   VERSION,
@@ -18,12 +23,13 @@ import {
 /** Default {@link ReadOptions.maxDepth}. */
 const MAX_DEPTH = 256
 
-/** Header bytes before the dictionary: magic and version. */
-const HEADER_LENGTH = MAGIC.length + 1
+/** Header bytes before the blocks: magic, version and flags. */
+const HEADER_LENGTH = MAGIC.length + 2
 
-/** A packed payload still inflating, in the slot it will fill. */
-class Pending {
-  constructor(readonly value: Promise<Binary>) {}
+/** A block's decoded bytes, and whether they are a fresh buffer of their own. */
+interface Decoded {
+  bytes: Uint8Array
+  owned: boolean
 }
 
 /**
@@ -42,24 +48,112 @@ function assign(record: BJSRecord, key: string, value: BJSValue): void {
 }
 
 /**
- * One synchronous pass over the body. A packed payload starts inflating where it is met and leaves
- * a placeholder; {@link jobs} fill the placeholders in once they settle, so every payload inflates
- * in parallel behind a single `await`.
+ * Reads a block header and starts decoding its bytes. Both declared lengths are bounded before
+ * anything is allocated: a stored length by the bytes that remain, an inflated one by what
+ * deflate could make of them.
+ */
+function readBlock(view: BufferView): Promise<Decoded> {
+  const offset = view.offset
+  const method = view.readUint8()
+  const byteLength = view.readVarint()
+
+  switch (method) {
+    case Method.Stored:
+      return Promise.resolve({ bytes: view.readBytes(byteLength), owned: false })
+    case Method.Deflate: {
+      const packed = view.readBytes(view.readVarint())
+      return inflate(packed, byteLength).then((bytes) => ({ bytes, owned: true }))
+    }
+    default:
+      throw new TypeError(`Unknown block method ${method} at offset ${offset}`)
+  }
+}
+
+/**
+ * Reads the payload table and decodes every payload out of the data blocks. Payloads lie back to
+ * back in each block in table order, and must fill it: a block with bytes no payload claims is as
+ * malformed as a payload that runs past its block.
+ */
+function readPayloads(view: BufferView, blocks: readonly Decoded[]): Binary[] {
+  const offsets = blocks.map(() => 0)
+  const payloads: Binary[] = []
+
+  for (let count = view.readVarint(); count > 0; count--) {
+    const offset = view.offset
+    const kind = view.readUint8()
+
+    if (!isKind(kind)) throw new TypeError(`Unknown binary kind ${kind} at offset ${offset}`)
+
+    const flags = view.readUint8()
+    const filter = decodeFilter(flags, isStrided(flags) ? view.readVarint() : 1)
+    const number = view.readVarint()
+    const byteLength = view.readVarint()
+    const width = getWidth(kind)
+    const block = blocks[number]
+
+    if (block === undefined)
+      throw new RangeError(`Block ${number} out of range at offset ${offset}`)
+
+    if (byteLength % width)
+      throw new RangeError(`${Kind[kind]} payload of ${byteLength} bytes is not whole elements`)
+
+    // The writer's checks, so that a document the writer could not have produced is refused here.
+    resolveFilter(filter, width, byteLength)
+
+    const start = offsets[number]!
+    if (byteLength > block.bytes.byteLength - start)
+      throw new RangeError(`Payload at offset ${offset} runs past the end of block ${number}`)
+
+    offsets[number] = start + byteLength
+
+    // Not when empty: two empty payloads of one empty block would share a buffer.
+    const whole = byteLength > 0 && byteLength === block.bytes.byteLength
+    let bytes = block.bytes.subarray(start, start + byteLength) as Uint8Array<ArrayBuffer>
+
+    // A copy that owns its buffer, aligned for the typed array and free of the document, unless
+    // the payload is a whole inflated block, which already is one. Not left to the filter: an
+    // element shuffle of single bytes does nothing, and so copies nothing.
+    if (!(whole && block.owned)) bytes = bytes.slice()
+
+    payloads.push(fromBytes(kind, revertFilter(bytes, width, filter)))
+  }
+
+  offsets.forEach((offset, number) => {
+    if (offset !== blocks[number]!.bytes.byteLength)
+      throw new RangeError(`Block ${number} holds bytes no payload claims`)
+  })
+
+  return payloads
+}
+
+/**
+ * One synchronous pass over the root value. Every payload is decoded by now, so a binary is a
+ * lookup like a key or a string.
  */
 class Reader {
   depth = 0
-  readonly jobs: Promise<void>[] = []
 
   /** Every inline string value of {@link MIN_SHARED_LENGTH} bytes or more, in document order. */
-  readonly strings: string[] = []
+  readonly strings: string[]
+
+  /**
+   * Every array, record, map, set, date and extension value, in the order their tags are met.
+   * An extension value's slot stays empty until it has been decoded.
+   */
+  readonly objects: (object | undefined)[] = []
 
   constructor(
     readonly view: BufferView,
     readonly keys: readonly string[],
+    strings: readonly string[],
+    readonly payloads: readonly Binary[],
+    readonly extensions: ReadonlyMap<number, Extension>,
     readonly maxDepth: number,
-  ) {}
+  ) {
+    this.strings = [...strings]
+  }
 
-  read(): BJSValue | Pending {
+  read(): BJSValue {
     const { view } = this
     const tag = view.readUint8()
 
@@ -104,33 +198,41 @@ class Reader {
         return this.readString(view.readBytes(view.readVarint()), false)
       case Tag.String16:
         return this.readString(view.readBytes(view.readVarint() * 2), true)
-      case Tag.StringRef:
-        return this.readStringRef()
       case Tag.Array:
         return this.readArray(view.readVarint())
       case Tag.Record:
         return this.readRecord(view.readVarint())
       case Tag.Binary:
-        return this.readBinary()
-      case Tag.Packed:
-        return this.readPacked()
+        return this.readIndex(this.payloads, 'Payload')
+      case Tag.Ref:
+        return this.readRef()
+      case Tag.StringRef:
+        return this.readIndex(this.strings, 'String reference')
+      case Tag.Date:
+        return this.readDate()
+      case Tag.Map:
+        return this.readMap(view.readVarint())
+      case Tag.Set:
+        return this.readSet(view.readVarint())
+      case Tag.Extension:
+        return this.readExtension()
       default:
         throw new TypeError(`Unknown tag 0x${tag.toString(16)} at offset ${view.offset - 1}`)
     }
+  }
+
+  /** An entry of a table by its varint index. */
+  readIndex<T>(table: readonly T[], name: string): T {
+    const offset = this.view.offset
+    const value = table[this.view.readVarint()]
+    if (value === undefined) throw new RangeError(`${name} out of range at offset ${offset}`)
+    return value
   }
 
   /** Decodes an inline string value and enters it in the string table if it is long enough. */
   readString(bytes: Uint8Array, utf16: boolean): string {
     const value = utf16 ? decodeUTF16(bytes) : decodeUTF8(bytes)
     if (bytes.byteLength >= MIN_SHARED_LENGTH) this.strings.push(value)
-    return value
-  }
-
-  readStringRef(): string {
-    const offset = this.view.offset
-    const value = this.strings[this.view.readVarint()]
-    if (value === undefined)
-      throw new RangeError(`String reference out of range at offset ${offset}`)
     return value
   }
 
@@ -144,98 +246,102 @@ class Reader {
     return BigInt.asIntN(bytes.length * 8, value)
   }
 
-  /** Resolves a slot now, or schedules it to be filled once its payload inflates. */
-  settle(value: BJSValue | Pending, fill: (value: BJSValue) => void): BJSValue {
-    if (!(value instanceof Pending)) return value
+  /** An object already read. The writer never refers into an extension value it is still in. */
+  readRef(): BJSValue {
+    const offset = this.view.offset
+    const index = this.view.readVarint()
 
-    const job = value.value.then(fill)
+    if (index >= this.objects.length)
+      throw new RangeError(`Object reference out of range at offset ${offset}`)
 
-    // Marks the rejection handled, so a throw later in this pass does not also report it unhandled.
-    job.catch(() => {})
-    this.jobs.push(job)
-    return null
+    const value = this.objects[index]
+    if (value === undefined)
+      throw new TypeError(`Reference into an extension value from inside it at offset ${offset}`)
+
+    return value as BJSValue
   }
 
-  enter(): void {
+  /**
+   * Enters a value that can be referred to, refusing to nest past {@link maxDepth}, and numbers it
+   * before its contents are read, as the writer does: that is what lets a cycle close.
+   */
+  enter<T extends object | undefined>(value: T): T {
     if (++this.depth > this.maxDepth)
       throw new RangeError(`Nesting deeper than ${this.maxDepth} at offset ${this.view.offset}`)
+
+    this.objects.push(value)
+    return value
   }
 
+  // Containers are filled by pushing rather than preallocated: the count is the document's word,
+  // and running out of bytes stops a lie about it long before memory would.
+
   readArray(count: number): BJSValue[] {
-    this.enter()
+    const result = this.enter<BJSValue[]>([])
 
-    // Pushed one at a time rather than preallocated: the count is the document's word, and running
-    // out of bytes stops a lie about it long before memory would.
-    const result: BJSValue[] = []
-
-    for (let index = 0; index < count; index++)
-      result.push(this.settle(this.read(), (value) => void (result[index] = value)))
+    for (let index = 0; index < count; index++) result.push(this.read())
 
     this.depth--
     return result
   }
 
   readRecord(count: number): BJSRecord {
-    this.enter()
+    const result = this.enter<BJSRecord>({})
 
-    const result: BJSRecord = {}
-
-    for (let index = 0; index < count; index++) {
-      const offset = this.view.offset
-      const key = this.keys[this.view.readVarint()]
-      if (key === undefined) throw new RangeError(`Key index out of range at offset ${offset}`)
-
-      assign(
-        result,
-        key,
-        this.settle(this.read(), (value) => assign(result, key, value)),
-      )
-    }
+    for (let index = 0; index < count; index++)
+      assign(result, this.readIndex(this.keys, 'Key'), this.read())
 
     this.depth--
     return result
   }
 
-  /** Reads a kind byte and a byte length, and checks the length is whole elements of the kind. */
-  readLayout(): { kind: Kind; width: number } {
+  readMap(count: number): Map<BJSValue, BJSValue> {
+    const result = this.enter(new Map<BJSValue, BJSValue>())
+
+    for (let index = 0; index < count; index++) result.set(this.read(), this.read())
+
+    this.depth--
+    return result
+  }
+
+  readSet(count: number): Set<BJSValue> {
+    const result = this.enter(new Set<BJSValue>())
+
+    for (let index = 0; index < count; index++) result.add(this.read())
+
+    this.depth--
+    return result
+  }
+
+  readDate(): Date {
     const offset = this.view.offset
-    const kind = this.view.readUint8()
+    const result = this.enter(new Date(NaN))
+    const time = this.read()
 
-    if (!isKind(kind)) throw new TypeError(`Unknown binary kind ${kind} at offset ${offset}`)
+    if (typeof time !== 'number') throw new TypeError(`Date at offset ${offset} is not a number`)
 
-    return { kind, width: getWidth(kind) }
+    result.setTime(time)
+    this.depth--
+    return result
   }
 
-  readBinary(): Binary {
-    const { kind, width } = this.readLayout()
-    const byteLength = this.view.readVarint()
+  /** Reserves the value's slot, reads what it encoded to, and decodes it into the slot. */
+  readExtension(): BJSValue {
+    const offset = this.view.offset
+    const type = this.view.readVarint()
+    const extension = this.extensions.get(type)
 
-    if (byteLength % width)
-      throw new RangeError(`${Kind[kind]} payload of ${byteLength} bytes is not whole elements`)
+    if (extension === undefined)
+      throw new TypeError(`Unknown extension type ${type} at offset ${offset}`)
 
-    // A copy that owns its buffer: aligned for the typed array, and free of the document.
-    return fromBytes(kind, this.view.readBytes(byteLength).slice())
-  }
+    const index = this.objects.length
+    this.enter(undefined)
 
-  readPacked(): Pending {
-    const { view } = this
-    const { kind, width } = this.readLayout()
-    const flags = view.readUint8()
-    const filter = decodeFilter(flags, view.readVarint())
-    const byteLength = view.readVarint()
-    const packed = view.readBytes(view.readVarint())
+    const value = extension.decode(this.read())
 
-    if (byteLength % width)
-      throw new RangeError(`${Kind[kind]} payload of ${byteLength} bytes is not whole elements`)
-
-    // The writer's checks, so that a document the writer could not have produced is refused here.
-    resolveFilter(filter, width, byteLength)
-
-    return new Pending(
-      inflate(packed, byteLength).then((bytes) =>
-        fromBytes(kind, revertFilter(bytes, width, filter)),
-      ),
-    )
+    this.objects[index] = value
+    this.depth--
+    return value as BJSValue
   }
 }
 
@@ -243,20 +349,23 @@ class Reader {
  * Decodes a BJS document.
  *
  * The checksum is verified before anything is parsed, so a damaged document fails as one, not as
- * whatever its first damaged byte happens to look like.
+ * whatever its first damaged byte happens to look like. Every block then inflates in parallel
+ * behind one `await`, and the rest is synchronous.
  *
  * Throws `TypeError` for bytes that are not a valid document (wrong magic, checksum mismatch,
- * unknown tag or kind, malformed UTF-8, a root that is not a record) and `RangeError` for values out
- * of bounds (truncation, unsupported version, key index, nesting depth, payload length).
+ * unknown tag, kind, method or extension, malformed UTF-8, a root that is not a record, another
+ * dictionary) and `RangeError` for values out of bounds (truncation, unsupported version, an index
+ * past its table, nesting depth, payload and block lengths).
  * @param source Document bytes. Not retained: every value read is a copy.
- * @param options Limits.
+ * @param options Limits, extensions and preset dictionary.
  * @returns Root record.
  */
 export default async function read(
   source: ArrayBufferLike | ArrayBufferView,
   options: ReadOptions = {},
 ): Promise<BJSRecord> {
-  const { maxDepth = MAX_DEPTH } = options
+  const { maxDepth = MAX_DEPTH, dictionary } = options
+  const extensions = getExtensions(options.extensions ?? [])
 
   const bytes = ArrayBuffer.isView(source)
     ? new Uint8Array(source.buffer, source.byteOffset, source.byteLength)
@@ -275,29 +384,50 @@ export default async function read(
     throw new TypeError('Checksum mismatch: the document is damaged')
 
   const view = BufferView.from(bytes.subarray(0, end))
-  view.offset = HEADER_LENGTH
+  view.offset = MAGIC.length + 1
 
-  const keys: string[] = []
+  const flags = view.readUint8()
+  if (flags & ~DICTIONARY) throw new TypeError(`Unknown document flags 0x${flags.toString(16)}`)
 
-  for (let count = view.readVarint(); count > 0; count--) {
-    const header = view.readVarint()
-    const length = Math.floor(header / 2)
+  // A document that used no dictionary is read without one, whatever the caller holds.
+  let preset: Dictionary = {}
 
-    keys.push(
-      header % 2 ? decodeUTF16(view.readBytes(length * 2)) : decodeUTF8(view.readBytes(length)),
-    )
+  if (flags & DICTIONARY) {
+    const id = view.readUint32()
+
+    if (dictionary === undefined) throw new TypeError('The document was written with a dictionary')
+    if (getDictionaryId(dictionary) !== id)
+      throw new TypeError('The document was written with another dictionary')
+
+    preset = dictionary
   }
 
-  const tag = view.bytes[view.offset]
+  const pending: Promise<Decoded>[] = []
+
+  do {
+    const block = readBlock(view)
+
+    // Marks the rejection handled, so a throw later in this walk does not also report it unhandled.
+    block.catch(() => {})
+    pending.push(block)
+  } while (view.byteRemain > 0)
+
+  const [structure, ...blocks] = await Promise.all(pending)
+  const body = BufferView.from(structure!.bytes)
+
+  const keys = [...(preset.keys ?? [])]
+  for (let count = body.readVarint(); count > 0; count--) keys.push(readKey(body))
+
+  const payloads = readPayloads(body, blocks)
+  const tag = body.bytes[body.offset]
 
   if (tag !== Tag.Record && (tag === undefined || tag < Tag.FixRecord || tag >= Tag.FixString))
     throw new TypeError('Root of a document must be a record')
 
-  const reader = new Reader(view, keys, maxDepth)
+  const reader = new Reader(body, keys, preset.strings ?? [], payloads, extensions, maxDepth)
   const root = reader.read() as BJSRecord
 
-  if (view.byteRemain > 0) throw new RangeError(`${view.byteRemain} bytes after the root record`)
+  if (body.byteRemain > 0) throw new RangeError(`${body.byteRemain} bytes after the root record`)
 
-  await Promise.all(reader.jobs)
   return root
 }

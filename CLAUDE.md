@@ -1,8 +1,9 @@
 # CLAUDE.md
 
-**BJS**: a compact binary JSON format with bigint, typed arrays and raw `ArrayBuffer`, plus
-per-payload compression aimed at mesh vertices, index buffers and RGBA bitmaps. It has one entry
-point (`read`, `write`, the `Tag`/`Kind` enums, `VERSION`, `MAGIC`) and no dependencies. The wire
+**BJS**: a compact binary JSON format with bigint, typed arrays, raw `ArrayBuffer`, `Date`, `Map`,
+`Set`, shared references, cycles and user extensions. Payload compression is aimed at mesh
+vertices, index buffers, animation and RGBA bitmaps. It has one entry point (`read`, `write`, the
+`Tag`/`Kind`/`Method` enums, `VERSION`, `MAGIC`) and no dependencies. The wire
 specification is [docs/FORMAT.md](docs/FORMAT.md); any change to the bytes changes that document
 and `VERSION`.
 
@@ -13,21 +14,24 @@ npm test          # node --import tsx --test "src/**/*.test.ts"
 npm run coverage  # thresholds: lines 95, branches 90, functions 95 (types.ts excluded: declarations)
 npm run build     # tsdown, platform neutral
 npx tsc --noEmit && npx prettier --check src
+UPDATE_VECTORS=1 npm test   # after a wire change: rewrites docs/vectors
 ```
 
 ## Layout
 
 | File             | Role                                                                     |
 | ---------------- | ------------------------------------------------------------------------ |
-| `types.ts`       | `Tag`, `Kind`, public types and options                                  |
+| `types.ts`       | `Tag`, `Kind`, `Method`, public types, `Extension`, `Dictionary`, options |
 | `bufferview.ts`  | growable little-endian cursor, varints, bounds-checked reads             |
 | `binary.ts`      | binary value ↔ kind ↔ bytes                                              |
 | `filter.ts`      | zigzag delta and element/record shuffle, default filter per kind, flags |
-| `compression.ts` | raw deflate through `CompressionStream`, length-capped inflate           |
+| `compression.ts` | raw deflate through `CompressionStream`, length-capped inflate, `MAX_RATIO` |
+| `dictionary.ts`  | key encoding, preset dictionary id                                       |
+| `extension.ts`   | extension list checks                                                    |
 | `string.ts`      | UTF-8 or UTF-16LE, whichever is shorter; the string-table threshold      |
 | `crc32.ts`       | CRC-32/IEEE                                                              |
-| `write.ts`       | one synchronous pass; packed payloads are left as holes, filled after `Promise.all` |
-| `read.ts`        | CRC first, then one synchronous pass; packed payloads fill placeholders after `Promise.all` |
+| `write.ts`       | one synchronous pass to the structure, then filter choice, grouping into blocks, deflate in parallel |
+| `read.ts`        | CRC first, every block inflated in parallel, then payloads and the root in one synchronous pass |
 
 ## Invariants
 
@@ -39,8 +43,14 @@ npx tsc --noEmit && npx prettier --check src
   `MIN_SHARED_LENGTH` bytes or more, and the writer must count exactly the same strings, including
   a string it writes inline again. A mismatch makes every later reference point at the wrong
   string, and the checksum cannot catch it.
+- **The object table is implicit too.** Every array, record, Date, Map, Set and extension value
+  takes the next index as its tag is met, before its contents. Writer and reader must number the
+  same objects in the same order, or every `Ref` after the first difference points elsewhere.
+- **Binaries are payloads.** A binary value is a payload index into the structure's table; one
+  index reads back as one object. Payloads fill their blocks exactly, in index order.
 - **Never trust a declared length.** Every count and length is bounds-checked against the bytes
-  that remain, and inflate is capped at the declared length.
+  that remain, and inflate is capped at the declared length, which is itself capped at
+  `MAX_RATIO` times the stored bytes before anything is allocated.
 - **Decoded binaries own their buffer** from offset 0, so they are aligned and hold on to nothing
   larger than themselves.
 
