@@ -11,6 +11,14 @@
   ],
   "author": "Yuriy Alexeev",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/treewyrm/bjs.git"
+  },
+  "homepage": "https://github.com/treewyrm/bjs#readme",
+  "bugs": {
+    "url": "https://github.com/treewyrm/bjs/issues"
+  },
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -24,7 +32,7 @@
   "files": [
     "dist",
     "!dist/**/*.d.ts.map",
-    "docs",
+    "docs/FORMAT.md",
     "LICENSE",
     "README.md"
   ],
