@@ -10,6 +10,7 @@ const sources = readdirSync(new URL('.', import.meta.url))
 describe('index', () => {
   it('exports the codec, its enums and constants', () => {
     deepStrictEqual(Object.keys(BJS).sort(), [
+      'Column',
       'Kind',
       'MAGIC',
       'Method',

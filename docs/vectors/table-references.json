@@ -1,0 +1,42 @@
+{
+  "description": "The object table around a table: the array, then each row, take the next indices, so references to them hold.",
+  "value": {
+    "rows": [
+      {
+        "n": 0
+      },
+      {
+        "n": 1
+      },
+      {
+        "n": 2
+      },
+      {
+        "n": 3
+      },
+      {
+        "n": 4
+      },
+      {
+        "n": 5
+      },
+      {
+        "n": 6
+      },
+      {
+        "n": 7
+      }
+    ],
+    "third": {
+      "$ref": [
+        "rows",
+        2
+      ]
+    },
+    "again": {
+      "$ref": [
+        "rows"
+      ]
+    }
+  }
+}

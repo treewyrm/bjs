@@ -30,13 +30,13 @@ const describePayload = async (value: Binary, options?: WriteOptions) =>
 
 describe('write', () => {
   it('writes an empty record', async () => {
-    deepStrictEqual(await write({}), seal(0x42, 0x4a, 0x53, 0x01, 0x00, ...stored([0, 0, 0x30])))
+    deepStrictEqual(await write({}), seal(0x42, 0x4a, 0x53, 0x02, 0x00, ...stored([0, 0, 0x30])))
   })
 
   it('writes one key and one small integer', async () => {
     deepStrictEqual(
       await write({ a: 1 }),
-      seal(0x42, 0x4a, 0x53, 0x01, 0x00, ...stored([0x01, 0x02, 0x61, 0x00, 0x31, 0x00, 0x81])),
+      seal(0x42, 0x4a, 0x53, 0x02, 0x00, ...stored([0x01, 0x02, 0x61, 0x00, 0x31, 0x00, 0x81])),
     )
   })
 
@@ -433,7 +433,7 @@ describe('dictionary', () => {
     deepStrictEqual(
       await write({ name: 'mesh' }, { dictionary }),
       seal(
-        ...[0x42, 0x4a, 0x53, 0x01, 0x01, ...checksum],
+        ...[0x42, 0x4a, 0x53, 0x02, 0x01, ...checksum],
         ...stored([0x00, 0x00, 0x31, 0x00, Tag.StringRef, 0x00]),
       ),
     )

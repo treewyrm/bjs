@@ -1,5 +1,8 @@
-/** Format version written into every header. A reader refuses any other. */
-export const VERSION = 1
+/**
+ * Format version written into every header. A reader also accepts version 1, which is version 2
+ * without {@link Tag.Table}, and refuses any other.
+ */
+export const VERSION = 2
 
 /** Leading bytes of every document: `BJS`. */
 export const MAGIC: readonly number[] = [0x42, 0x4a, 0x53]
@@ -52,6 +55,12 @@ export enum Tag {
   /** A value of a registered {@link Extension}: its type, then the value it encodes to. */
   Extension = 0x19,
 
+  /**
+   * An array of records that share their keys, stored by column: a row count, then each column's
+   * key, {@link Column} type and payloads. Reads back as the array of records.
+   */
+  Table = 0x1a,
+
   /** `0x20`–`0x2f`: array of 0–15 items, count in the low nibble. */
   FixArray = 0x20,
 
@@ -92,6 +101,40 @@ export enum Kind {
   Float16 = 11,
   Float32 = 12,
   Float64 = 13,
+}
+
+/** How a {@link Tag.Table} column stores its cells, the byte after its key. */
+export enum Column {
+  /** One payload of any integer or float kind; 64-bit kinds hold safe integers. */
+  Number = 0,
+
+  /**
+   * A scale byte, then one payload of integers: each cell is the integer divided by ten to the
+   * scale. Prices and measurements written with a few decimals compress as integers, where their
+   * floats are noise below the last digit.
+   */
+  Decimal = 1,
+
+  /** One payload of `BigInt64` or `BigUint64`. */
+  BigInt = 2,
+
+  /** One `Uint8` payload of 0 or 1. */
+  Boolean = 3,
+
+  /** UTF-8 byte lengths, then the strings' UTF-8 bytes back to back. */
+  String = 4,
+
+  /**
+   * Lengths and bytes of the distinct strings, as for {@link String}, then each row's index
+   * among them.
+   */
+  Dictionary = 5,
+
+  /**
+   * A flag on any type: the column may hold `null`. A validity bitmap payload comes first among
+   * its payloads, one bit a row, and the type's own payloads hold only the cells it marks present.
+   */
+  Nullable = 0x80,
 }
 
 export type TypedArray =
@@ -209,6 +252,13 @@ export interface WriteOptions {
 
   /** Preset keys and strings. */
   dictionary?: Dictionary
+
+  /**
+   * Whether an array of records that share their keys, holding only numbers, bigints, booleans
+   * and strings, is stored by column. Its number columns are payloads, asked of `pack` at the
+   * array's path and the column key. Default `true`.
+   */
+  tables?: boolean
 }
 
 export interface ReadOptions {

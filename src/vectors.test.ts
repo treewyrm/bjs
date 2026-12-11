@@ -41,6 +41,7 @@ interface Options {
   search?: boolean
   dictionary?: Dictionary
   extensions?: number[]
+  tables?: boolean
 }
 
 interface Vector {
@@ -170,11 +171,13 @@ const writeOptions = ({
   search,
   dictionary,
   extensions = [],
+  tables,
 }: Options = {}): WriteOptions => ({
   pack: typeof pack === 'object' ? () => pack : pack,
   search,
   dictionary,
   extensions: extensions.map(extension),
+  tables,
 })
 
 /** Every case: what it covers, the value, and the options it is written with. */
@@ -234,7 +237,9 @@ const cases: Record<string, () => { description: string; value: BJSRecord; optio
   }),
 
   containers: () => ({
-    description: 'Fix and counted arrays and records, nested, with repeated keys.',
+    description:
+      'Fix and counted arrays and records, nested, with repeated keys. Written without tables, so that the list of records stays one.',
+    options: { tables: false },
     value: {
       list: Array.from({ length: 16 }, (_, i) => ({ id: i })),
       record: Object.fromEntries(
@@ -242,6 +247,55 @@ const cases: Record<string, () => { description: string; value: BJSRecord; optio
       ),
     },
   }),
+
+  table: () => ({
+    description:
+      'An array of records stored by column: walking integers with delta, a 64-bit timestamp read as a number, a decimal, a float, a bigint and a boolean.',
+    value: {
+      rows: Array.from({ length: 12 }, (_, i) => ({
+        id: 100 + i,
+        time: 1_765_000_000_000 + i * 1500,
+        price: [19.99, 0.05, 1234.5][i % 3]!,
+        ratio: Math.PI * i,
+        big: -(2n ** 40n) * BigInt(i),
+        active: i % 3 !== 0,
+      })),
+    },
+  }),
+
+  'table-strings': () => ({
+    description:
+      'String columns: mostly unique values stored as they are, repeated ones as a dictionary, in UTF-8 of one to four bytes a character.',
+    value: {
+      rows: Array.from({ length: 12 }, (_, i) => ({
+        name: `${['Ann', 'Émile', '中文', '😀'][i % 4]} ${i}`,
+        colour: ['red', 'green', ''][i % 3]!,
+      })),
+    },
+  }),
+
+  'table-nullable': () => ({
+    description:
+      'Nullable columns: a validity bitmap, then only the present cells. A decimal keeps its scale before the bitmap, and a column of nothing but null is an empty number column.',
+    value: {
+      rows: Array.from({ length: 10 }, (_, i) => ({
+        id: i % 4 ? i : null,
+        price: i % 3 ? [19.99, 0.05][i % 2]! : null,
+        kind: i === 9 ? null : ['red', 'blue'][i % 2]!,
+        none: null,
+      })),
+    },
+  }),
+
+  'table-references': () => {
+    const rows = Array.from({ length: 8 }, (_, i) => ({ n: i }))
+
+    return {
+      description:
+        'The object table around a table: the array, then each row, take the next indices, so references to them hold.',
+      value: { rows, third: rows[2]!, again: rows },
+    }
+  },
 
   references: () => {
     const shared = { name: 'shared' }

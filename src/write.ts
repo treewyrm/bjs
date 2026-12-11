@@ -13,10 +13,13 @@ import {
   type ResolvedFilter,
   resolveFilter,
 } from './filter.js'
+import { getKeys, isRecord } from './record.js'
 import { encodeString, MIN_SHARED_LENGTH } from './string.js'
+import { getTable, type TableColumn } from './table.js'
 import {
   type Binary,
   type BJSRecord,
+  Column,
   type Extension,
   type Filter,
   Kind,
@@ -75,22 +78,6 @@ interface Block {
   deflate: boolean
   parts: Uint8Array[]
   byteLength: number
-}
-
-/** Whether a value is skipped in a record and written as `null` in an array, as JSON does. */
-const isSkipped = (value: unknown): boolean =>
-  value === undefined || typeof value === 'function' || typeof value === 'symbol'
-
-/**
- * Whether an object is stored as a record: a plain object only. Anything with a prototype of its
- * own would not read back as what it was, so it must be an extension or a built-in type, and is
- * refused otherwise rather than flattened into its fields.
- */
-export function isRecord(value: unknown): value is BJSRecord {
-  if (typeof value !== 'object' || value === null) return false
-
-  const prototype = Object.getPrototypeOf(value)
-  return prototype === Object.prototype || prototype === null
 }
 
 /** Human-readable path, for error messages: `$.mesh.groups[2]`. */
@@ -424,26 +411,69 @@ class Writer {
   }
 
   writeArray(value: readonly unknown[]): void {
+    const columns = this.options.tables === false ? undefined : getTable(value, this.objects)
+    if (columns) return this.writeTable(value as readonly object[], columns)
+
     this.writeCount(value.length, Tag.FixArray, Tag.Array)
 
     for (let index = 0; index < value.length; index++) this.writeAt(index, value[index])
   }
 
+  /** Index of a key, entering it in the dictionary the first time it is met. */
+  getKeyIndex(key: string): number {
+    let index = this.keys.get(key)
+
+    if (index === undefined) {
+      this.keys.set(key, (index = this.keyCount++))
+      this.added.push(key)
+    }
+
+    return index
+  }
+
   writeRecord(value: BJSRecord): void {
-    const keys = Object.keys(value).filter((key) => !isSkipped(value[key]))
+    const keys = getKeys(value)
 
     this.writeCount(keys.length, Tag.FixRecord, Tag.Record)
 
     for (const key of keys) {
-      let index = this.keys.get(key)
+      this.view.writeVarint(this.getKeyIndex(key))
+      this.writeAt(key, value[key])
+    }
+  }
 
-      if (index === undefined) {
-        this.keys.set(key, (index = this.keyCount++))
-        this.added.push(key)
+  /**
+   * Writes an array of records by column. Its rows take the object indices after the array's, in
+   * order, as the reader numbers them: a later reference to a row is a {@link Tag.Ref} as it would
+   * be had the rows been written one by one.
+   */
+  writeTable(rows: readonly object[], columns: readonly TableColumn[]): void {
+    const { view } = this
+
+    for (const row of rows) this.objects.set(row, this.objects.size)
+
+    view.writeUint8(Tag.Table).writeVarint(rows.length).writeVarint(columns.length)
+
+    for (const { key, type, scale, parts } of columns) {
+      view.writeVarint(this.getKeyIndex(key)).writeUint8(type)
+      if ((type & ~Column.Nullable) === Column.Decimal) view.writeUint8(scale)
+
+      this.path.push(key)
+
+      for (const { value, filter, ask } of parts) {
+        const kind = getKind(value)!
+        const bytes = toBytes(value)
+        const index = this.payloads.length
+
+        this.payloads.push({
+          kind,
+          bytes,
+          filters: this.getFilters(value, kind, bytes, filter, ask),
+        })
+        view.writeVarint(index)
       }
 
-      this.view.writeVarint(index)
-      this.writeAt(key, value[key])
+      this.path.pop()
     }
   }
 
@@ -486,12 +516,22 @@ class Writer {
     this.view.writeUint8(Tag.Binary).writeVarint(index)
   }
 
-  /** Filters a payload may be stored with; none for raw. See {@link PackCallback}. */
-  getFilters(value: Binary, kind: Kind, { byteLength }: Uint8Array): ResolvedFilter[] {
+  /**
+   * Filters a payload may be stored with; none for raw. See {@link PackCallback}.
+   * @param fallback The filter without a choice or `search`: the kind's, or what a column knows.
+   * @param ask Whether to ask `pack`, which a string column's parts are not.
+   */
+  getFilters(
+    value: Binary,
+    kind: Kind,
+    { byteLength }: Uint8Array,
+    fallback = getFilter(kind),
+    ask = true,
+  ): ResolvedFilter[] {
     const { pack = true, search = false } = this.options
     if (pack === false) return []
 
-    const choice = typeof pack === 'function' ? pack(value, [...this.path]) : undefined
+    const choice = ask && typeof pack === 'function' ? pack(value, [...this.path]) : undefined
     if (choice === false) return []
 
     const filters: readonly Filter[] =
@@ -501,7 +541,7 @@ class Writer {
           : [choice as Filter]
         : search
           ? getCandidates(kind)
-          : [getFilter(kind)]
+          : [fallback]
 
     // Resolved here so that a bad filter throws at its path, not from inside the compression.
     return filters.map((filter) => resolveFilter(filter, getWidth(kind), byteLength))

@@ -1,0 +1,67 @@
+{
+  "description": "Nullable columns: a validity bitmap, then only the present cells. A decimal keeps its scale before the bitmap, and a column of nothing but null is an empty number column.",
+  "value": {
+    "rows": [
+      {
+        "id": null,
+        "price": null,
+        "kind": "red",
+        "none": null
+      },
+      {
+        "id": 1,
+        "price": 0.05,
+        "kind": "blue",
+        "none": null
+      },
+      {
+        "id": 2,
+        "price": 19.99,
+        "kind": "red",
+        "none": null
+      },
+      {
+        "id": 3,
+        "price": null,
+        "kind": "blue",
+        "none": null
+      },
+      {
+        "id": null,
+        "price": 19.99,
+        "kind": "red",
+        "none": null
+      },
+      {
+        "id": 5,
+        "price": 0.05,
+        "kind": "blue",
+        "none": null
+      },
+      {
+        "id": 6,
+        "price": null,
+        "kind": "red",
+        "none": null
+      },
+      {
+        "id": 7,
+        "price": 0.05,
+        "kind": "blue",
+        "none": null
+      },
+      {
+        "id": null,
+        "price": 19.99,
+        "kind": "red",
+        "none": null
+      },
+      {
+        "id": 9,
+        "price": null,
+        "kind": null,
+        "none": null
+      }
+    ]
+  }
+}

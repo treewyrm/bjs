@@ -1,0 +1,127 @@
+{
+  "description": "An array of records stored by column: walking integers with delta, a 64-bit timestamp read as a number, a decimal, a float, a bigint and a boolean.",
+  "value": {
+    "rows": [
+      {
+        "id": 100,
+        "time": 1765000000000,
+        "price": 19.99,
+        "ratio": 0,
+        "big": {
+          "$bigint": "0"
+        },
+        "active": false
+      },
+      {
+        "id": 101,
+        "time": 1765000001500,
+        "price": 0.05,
+        "ratio": 3.141592653589793,
+        "big": {
+          "$bigint": "-1099511627776"
+        },
+        "active": true
+      },
+      {
+        "id": 102,
+        "time": 1765000003000,
+        "price": 1234.5,
+        "ratio": 6.283185307179586,
+        "big": {
+          "$bigint": "-2199023255552"
+        },
+        "active": true
+      },
+      {
+        "id": 103,
+        "time": 1765000004500,
+        "price": 19.99,
+        "ratio": 9.42477796076938,
+        "big": {
+          "$bigint": "-3298534883328"
+        },
+        "active": false
+      },
+      {
+        "id": 104,
+        "time": 1765000006000,
+        "price": 0.05,
+        "ratio": 12.566370614359172,
+        "big": {
+          "$bigint": "-4398046511104"
+        },
+        "active": true
+      },
+      {
+        "id": 105,
+        "time": 1765000007500,
+        "price": 1234.5,
+        "ratio": 15.707963267948966,
+        "big": {
+          "$bigint": "-5497558138880"
+        },
+        "active": true
+      },
+      {
+        "id": 106,
+        "time": 1765000009000,
+        "price": 19.99,
+        "ratio": 18.84955592153876,
+        "big": {
+          "$bigint": "-6597069766656"
+        },
+        "active": false
+      },
+      {
+        "id": 107,
+        "time": 1765000010500,
+        "price": 0.05,
+        "ratio": 21.991148575128552,
+        "big": {
+          "$bigint": "-7696581394432"
+        },
+        "active": true
+      },
+      {
+        "id": 108,
+        "time": 1765000012000,
+        "price": 1234.5,
+        "ratio": 25.132741228718345,
+        "big": {
+          "$bigint": "-8796093022208"
+        },
+        "active": true
+      },
+      {
+        "id": 109,
+        "time": 1765000013500,
+        "price": 19.99,
+        "ratio": 28.274333882308138,
+        "big": {
+          "$bigint": "-9895604649984"
+        },
+        "active": false
+      },
+      {
+        "id": 110,
+        "time": 1765000015000,
+        "price": 0.05,
+        "ratio": 31.41592653589793,
+        "big": {
+          "$bigint": "-10995116277760"
+        },
+        "active": true
+      },
+      {
+        "id": 111,
+        "time": 1765000016500,
+        "price": 1234.5,
+        "ratio": 34.55751918948772,
+        "big": {
+          "$bigint": "-12094627905536"
+        },
+        "active": true
+      }
+    ]
+  }
+}

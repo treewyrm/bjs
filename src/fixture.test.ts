@@ -40,7 +40,7 @@ export function deflated(bytes: readonly number[], packed: Uint8Array): number[]
 
 /** A document of no dictionary, a structure and data blocks, each a block's whole bytes. */
 export const document = (...blocks: number[][]): Uint8Array =>
-  seal(0x42, 0x4a, 0x53, 0x01, 0x00, ...blocks.flat())
+  seal(0x42, 0x4a, 0x53, 0x02, 0x00, ...blocks.flat())
 
 /** A document whose structure is stored, followed by stored data blocks. */
 export const plain = (structure: number[], ...blocks: number[][]): Uint8Array =>

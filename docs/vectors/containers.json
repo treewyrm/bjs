@@ -1,5 +1,8 @@
 {
-  "description": "Fix and counted arrays and records, nested, with repeated keys.",
+  "description": "Fix and counted arrays and records, nested, with repeated keys. Written without tables, so that the list of records stays one.",
+  "options": {
+    "tables": false
+  },
   "value": {
     "list": [
       {

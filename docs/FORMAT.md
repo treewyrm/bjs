@@ -1,4 +1,4 @@
-# BJS wire format, version 1
+# BJS wire format, version 2
 
 Every multi-byte number is little-endian. A **varint** is unsigned LEB128: seven bits a byte, low
 group first, high bit set on every byte but the last. Readers accept at most eight bytes and at most
@@ -9,7 +9,7 @@ group first, high bit set on every byte but the last. Readers accept at most eig
 ```
 offset  size     field
 0       3        magic  'B' 'J' 'S'  (42 4A 53)
-3       1        version             (01)
+3       1        version             (02)
 4       1        flags               bit 0: a dictionary id follows; bits 1–7 reserved, 0
 5       4        dictionary id       only with flag bit 0
 …       …        blocks, one after another; the first is the structure
@@ -19,7 +19,10 @@ end-4   4        CRC-32 of every preceding byte
 The checksum is CRC-32/IEEE (reflected, polynomial `0xEDB88320`, initial and final XOR
 `0xFFFFFFFF`), the one zlib, gzip and PNG use. Readers verify it before parsing anything else.
 
-The smallest document, `{}`, is 14 bytes: `42 4A 53 01 00 | 00 03 00 00 30 | CRC`.
+The smallest document, `{}`, is 14 bytes: `42 4A 53 02 00 | 00 03 00 00 30 | CRC`.
+
+Version 1 is version 2 without [tables](#tables). A reader of version 2 reads a version 1 document
+as it is, and refuses a table in one.
 
 ### Blocks
 
@@ -100,7 +103,8 @@ Each value is one tag byte and its payload.
 | `17`        | Map            | varint count, then that many (key value, value) pairs            | `Map`    |
 | `18`        | Set            | varint count, then that many values                              | `Set`    |
 | `19`        | Extension      | varint type, then one value: what the extension encoded          | anything |
-| `1A`–`1F`   | —              | reserved                                                         |          |
+| `1A`        | Table          | an array of records stored by column, see [tables](#tables)      | array    |
+| `1B`–`1F`   | —              | reserved                                                         |          |
 | `20`–`2F`   | FixArray       | count is `tag & 0x0F`, then the values                           | array    |
 | `30`–`3F`   | FixRecord      | count is `tag & 0x0F`, then the pairs                            | object   |
 | `40`–`5F`   | FixString      | UTF-8 of `tag & 0x1F` bytes                                      | string   |
@@ -122,6 +126,8 @@ builds one as it goes, and the writer keeps the same count.
   the table.
 - Keys are not in this table. They have the [key dictionary](#key-dictionary), and a value that
   equals a key is still written inline the first time.
+- Strings in a [table](#tables) column are not in it either. They are payload bytes, never inline
+  values, and neither enter the table nor refer into it.
 
 The writer uses a reference only when it is strictly shorter than writing the string inline. Past
 index 127 a reference takes three bytes, which is no shorter than a two-byte string inline. Such a
@@ -137,6 +143,9 @@ string table, the object table is not stored: reader and writer count the same o
   met, **before** its contents are read. A Ref inside a container can therefore refer to the
   container itself, or to any container still open around it, which is what a cycle is.
 - The root record is index 0.
+- A **Table** takes the next index for its array and then one for each of its rows, in row order,
+  as its tag is met. A Ref can therefore refer to the array or to any one row, as it could had the
+  rows been written one by one.
 - A **Ref** reads as the object at that index. It adds nothing to the table.
 - Binary values are not in this table: the [payload index](#payloads) does the same for them. One
   payload index always reads back as one object.
@@ -165,6 +174,63 @@ refuses a type it has no extension for.
 
 The type numbers are the application's to assign. Reader and writer must agree on them.
 
+### Tables
+
+A table is an array of records that share their keys, stored column by column: each column's
+cells are one or more [payloads](#payloads), so a column of numbers is compressed as numbers rather
+than interleaved with every other column. It reads back as an array of records, each with the
+column keys in column order.
+
+```
+varint   row count
+varint   column count       at least 1
+per column:
+  varint key index
+  u8     column type        bit 7: nullable
+  u8     scale              Decimal only
+  varint validity          nullable only: payload index of the bitmap
+  varint payload index …    as the type says
+```
+
+| Type | Name       | Then                                          | Cell reads as                    |
+| ---- | ---------- | --------------------------------------------- | -------------------------------- |
+| 0    | Number     | values                                        | the value; a 64-bit kind must hold a safe integer |
+| 1    | Decimal    | u8 scale (1–15), values of an integer kind    | the value ÷ 10^scale, a division |
+| 2    | BigInt     | values, `BigInt64` or `BigUint64`             | bigint                           |
+| 3    | Boolean    | values, `Uint8`, each 0 or 1                  | boolean                          |
+| 4    | String     | lengths, bytes                                | string                           |
+| 5    | Dictionary | lengths, bytes, index                         | the string at the row's index    |
+
+Each name after the type is a varint payload index:
+
+- **values**: one element a row. Number takes any integer or float kind; Decimal any integer kind.
+- **lengths**: `Uint8`, `Uint16` or `Uint32`, the UTF-8 byte length of each string.
+- **bytes**: `Uint8`, the strings' UTF-8 back to back. Their lengths add up to exactly its length,
+  and no string starts on a continuation byte.
+- **index**: `Uint8`, `Uint16` or `Uint32`, one a row, each below the dictionary's string count.
+  A dictionary's lengths and bytes hold its distinct strings, not one a row.
+
+**Nullable.** Bit 7 of the type byte (`80`) marks a column that may hold `null`; the low seven
+bits are the type. Its **validity** bitmap is a `Uint8` payload of `ceil(rows / 8)` bytes: bit
+`i & 7` of byte `i >> 3` is set when row `i`'s cell is present and clear when it is `null`. Bits
+past the last row are clear. The type's own payloads then hold the present cells only, in row order,
+so "one a row" above means one a present row: a `null` takes no place among the values, the
+lengths or a dictionary's indices. A column of nothing but `null` still has a type, whose payloads
+are empty.
+
+A Decimal cell is the integer divided by `10^scale`: a division, since multiplying by `10^-scale`
+is not exact. It reads back as exactly the double the writer had, because the writer checks that
+this division gives it.
+
+The row count is never taken on trust. Every column holds exactly that many cells, or a nullable
+one exactly as many as its bitmap marks present, and its
+payloads are bounded like any others, so a reader creates the rows only after every column has
+been read. A table with no columns would bound nothing, and is refused.
+
+Column payloads are entries of the payload table like any others: filters, blocks and the deflate
+limits apply. They do not read back as binary values themselves, and the writer never refers to one
+twice.
+
 ### How the writer chooses
 
 The format admits more than one encoding of most values. The reader accepts any of them; the
@@ -180,6 +246,25 @@ writer always picks the shortest, by these rules.
   surrogate: UTF-8 cannot represent one. Otherwise FixString up to 31 bytes, then String8. Keys
   follow the same rule.
 - **Array and record.** The Fix form up to 15 items or entries, then the counted form.
+- **Table.** An array is a table when it holds at least 8 records, all distinct, none written
+  before, with the same keys in the same order once `undefined`, functions and symbols are left
+  out, and each column all numbers, all bigints of 64 bits, all booleans or all well-formed strings,
+  any of them `null`. Anything else, a nested object or a column of two types, is written row by
+  row; so is a record whose cell is `undefined`, since it leaves that key out. The `tables: false`
+  option turns tables off. Its columns:
+  - A column holding `null` is nullable, and takes its type from the other cells alone. One of
+    nothing but `null` is an empty `Uint8` Number column.
+  - Integers that are all safe take the narrowest of `Uint8`, `Uint16`, `Uint32`, `Int8`, `Int16`,
+    `Int32` and `BigInt64`.
+  - Other numbers are a Decimal at the fewest places, up to 15, that give back every value exactly
+    (−0 never does), and otherwise the narrowest of `Float16`, `Float32` and `Float64` that holds
+    every value.
+  - Bigints take `BigInt64` if they all fit, then `BigUint64`, and keep the array out of a table if
+    neither holds them.
+  - Strings are a Dictionary when the column has under half as many distinct values as present cells, in
+    the order first met, and a String column otherwise. Lengths and indices take the narrowest
+    unsigned kind. A string with a lone surrogate keeps the array out of a table, since UTF-8 cannot
+    carry it.
 - **Objects.** An object met again is a Ref. Otherwise: a binary value is a payload; an array an
   array; an object whose prototype is `Object.prototype` or `null` a record; then a value a
   registered extension claims; then Map, Set and Date. Anything else is refused. Extensions are
@@ -284,6 +369,7 @@ Every block of 64 bytes or more, the structure included, is deflated, and kept d
 that is strictly smaller than storing it.
 
 **Default filters.** These have no record layout to go on, so their stride is 1 except for RGBA.
+[Table](#tables) columns have their own, below.
 
 | Kind                                | Filter                       | Why                                                       |
 | ----------------------------------- | ---------------------------- | --------------------------------------------------------- |
@@ -291,6 +377,21 @@ that is strictly smaller than storing it.
 | Uint16/32, BigUint64                | delta, shuffle by element    | usually index buffers, which step through nearby vertices |
 | Uint8Clamped                        | stride 4, delta              | `ImageData`: each RGBA channel against the last pixel's   |
 | ArrayBuffer, DataView, Int8, Uint8  | none                         | nothing is known about the layout                         |
+
+**Table columns.** What a column holds is known, so its payloads take these instead:
+
+| Payload                                   | Filter                                                  |
+| ----------------------------------------- | ------------------------------------------------------- |
+| integer values, Decimal values, dictionary index | delta when the column walks, shuffle by element when wider than a byte |
+| float values                              | shuffle by element                                      |
+| booleans, string bytes, validity bitmaps  | none                                                    |
+| string lengths                            | shuffle by element when wider than a byte               |
+
+A column **walks** when the zigzag differences between neighbouring rows take under three quarters
+of the bits the values do. Ids, timestamps and sorted values walk, and delta shrinks them to almost
+nothing; it costs about a tenth on values that do not walk, so it has to win by a margin. The `pack`
+callback is asked about Number, Decimal and BigInt values, with the array's path and the column key,
+and `search` tries the kind's candidates for every column payload.
 
 **Search.** Asked to search, the writer tries several filters instead of the default and keeps the
 smallest: none, then the default's steps one at a time (shuffle, delta and shuffle; or delta, and
@@ -327,6 +428,24 @@ file compressed with gzip -9.
 The animation's 11k channels write in about 80 ms (180 ms with search) and read in about 40 ms.
 Before payloads shared blocks, the same document was 3682 KB and took 900 ms to write.
 
+**Tables.** 200,000 generated rows of seven columns: a sequential id, a millisecond timestamp, a
+two-decimal price, a quantity of 1–50, a boolean, one of six categories, and a mostly unique name.
+
+| Encoding                                | Size    |
+| --------------------------------------- | ------- |
+| JSON                                    | 23.6 MB |
+| JSON, gzip -9                           | 4088 KB |
+| BJS, rows one by one (`tables: false`)  | 3776 KB |
+| BJS, columns by hand as typed arrays    | 2233 KB (with search) |
+| BJS, table                              | 1886 KB |
+
+By column the table stores the ids in under 1 KB, the timestamps in 309 KB rather than 618, the
+prices as integers in 424 KB rather than 638, the categories in 73 KB and the names in 910 KB rather
+than 1053. With a tenth of the prices, a seventh of the names and a thirteenth of the categories
+`null`, the table is 1706 KB, and the rows one by one 3595 KB. Decimal columns measured 2 to 4 times smaller than the same values as shuffled `Float64`.
+A million such rows are 9.2 MB, written in about 1.6 s and read in about 0.4 s; row by row they are
+18.4 MB, written in 2.7 s and read in 0.5 s.
+
 ## Preset dictionary
 
 Many small documents of one shape repeat the same keys and strings. Reader and writer can agree on
@@ -357,7 +476,7 @@ description gives the value in tagged JSON:
 | `{ "$ref": [path…] }`                  | the object first met at that path: keys and indices from the root; a Map entry is its position, then 0 for the key or 1 for the value |
 
 A description may also give the `options` it was written with: `pack` (`false`, or one filter for
-every payload), `dictionary`, and `extensions` (the types in use). An implementation should read
+every payload), `dictionary`, `extensions` (the types in use) and `tables` (`false`). An implementation should read
 every document as its description says. Writing the description should give the same blocks, though
 deflated ones may differ in their compressed bytes between deflate implementations.
 
@@ -365,8 +484,8 @@ deflated ones may differ in their compressed bytes between deflate implementatio
 
 | Error        | When                                                                                       |
 | ------------ | ------------------------------------------------------------------------------------------ |
-| `TypeError`  | not a document (magic), checksum mismatch, unknown document flags, a missing or different dictionary, unknown block method, a damaged deflate stream, reserved tag, unknown kind, unknown or contradictory filter flags, an unknown extension type, a Ref into an extension value from inside it, a Date that is not a number, malformed UTF-8, a root that is not a record |
-| `RangeError` | unsupported version, truncation, a varint out of range, an index past its table (key, string, object, payload or block), nesting deeper than `maxDepth`, a payload length that is not whole elements, a stride of 0, a record shuffle over a partial record, a payload past the end of its block, a block with bytes no payload claims, inflated length ≠ declared, a declared length deflate could not reach, bytes after the root |
+| `TypeError`  | not a document (magic), checksum mismatch, unknown document flags, a missing or different dictionary, unknown block method, a damaged deflate stream, reserved tag, unknown kind, unknown or contradictory filter flags, an unknown extension type, a Ref into an extension value from inside it, a Date that is not a number, malformed UTF-8, a root that is not a record, a table in a version 1 document, a table of no columns or with a key twice, an unknown column type, a payload of a kind its column does not take, a validity bitmap with a bit past the last row, a boolean cell other than 0 or 1, a string that starts inside a character |
+| `RangeError` | unsupported version, truncation, a varint out of range, an index past its table (key, string, object, payload or block), nesting deeper than `maxDepth`, a payload length that is not whole elements, a stride of 0, a record shuffle over a partial record, a payload past the end of its block, a block with bytes no payload claims, inflated length ≠ declared, a declared length deflate could not reach, bytes after the root, a column of another length than its table or than its bitmap marks present, a validity bitmap of another length than the rows need, string lengths that do not add up to their bytes, a dictionary index past its strings, a decimal scale outside 1–15, a 64-bit number cell past a safe integer |
 
 The writer raises `TypeError` for a value it cannot store: an object no extension claims, or a
 cycle back through an extension value. The message names the path, such as `$.mesh.created`. It

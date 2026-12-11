@@ -1,9 +1,9 @@
 # CLAUDE.md
 
 **BJS**: a compact binary JSON format with bigint, typed arrays, raw `ArrayBuffer`, `Date`, `Map`,
-`Set`, shared references, cycles and user extensions. Payload compression is aimed at mesh
+`Set`, shared references, cycles, user extensions and columnar tables. Payload compression is aimed at mesh
 vertices, index buffers, animation and RGBA bitmaps. It has one entry point (`read`, `write`, the
-`Tag`/`Kind`/`Method` enums, `VERSION`, `MAGIC`) and no dependencies. The wire
+`Tag`/`Kind`/`Method`/`Column` enums, `VERSION`, `MAGIC`) and no dependencies. The wire
 specification is [docs/FORMAT.md](docs/FORMAT.md); any change to the bytes changes that document
 and `VERSION`.
 
@@ -21,7 +21,9 @@ UPDATE_VECTORS=1 npm test   # after a wire change: rewrites docs/vectors
 
 | File             | Role                                                                     |
 | ---------------- | ------------------------------------------------------------------------ |
-| `types.ts`       | `Tag`, `Kind`, `Method`, public types, `Extension`, `Dictionary`, options |
+| `types.ts`       | `Tag`, `Kind`, `Method`, `Column`, public types, `Extension`, `Dictionary`, options |
+| `record.ts`      | what a record is, its written keys, `__proto__`-safe assignment          |
+| `table.ts`       | whether an array is a table, each column's type, kind and default filter; string column decoding |
 | `bufferview.ts`  | growable little-endian cursor, varints, bounds-checked reads             |
 | `binary.ts`      | binary value ↔ kind ↔ bytes                                              |
 | `filter.ts`      | zigzag delta and element/record shuffle, default filter per kind, flags |
@@ -46,6 +48,12 @@ UPDATE_VECTORS=1 npm test   # after a wire change: rewrites docs/vectors
 - **The object table is implicit too.** Every array, record, Date, Map, Set and extension value
   takes the next index as its tag is met, before its contents. Writer and reader must number the
   same objects in the same order, or every `Ref` after the first difference points elsewhere.
+- **Tables number their rows.** A table's array takes its object index, then each row the next
+  one, in order. A row met before the array keeps the array out of a table.
+- **Table cells are checked, not trusted.** Rows are made only after every column has proved to
+  hold exactly the row count (a nullable one, exactly what its validity bitmap marks present, with
+  no bit set past the last row), and a table of no columns is refused. A Decimal is chosen only when
+  the reader's division gives back each value exactly, as the stored integer (−0 never does).
 - **Binaries are payloads.** A binary value is a payload index into the structure's table; one
   index reads back as one object. Payloads fill their blocks exactly, in index order.
 - **Never trust a declared length.** Every count and length is bounds-checked against the bytes

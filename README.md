@@ -111,6 +111,24 @@ for about twice the writing time.
 Every filter is lossless for every type, floats included. [FORMAT.md](docs/FORMAT.md#payloads) has
 the exact steps, a table of what suits which data, and measurements.
 
+## Tables
+
+An array of 8 or more records with the same keys, holding only numbers, bigints, booleans and
+strings, is stored by column and reads back as the same array of records. There is nothing to do:
+
+```ts
+const bytes = await write({ rows }) // rows: [{ id: 1, price: 19.99, kind: 'red' }, …]
+```
+
+Each column takes the narrowest type that holds it exactly. Integers that walk, such as ids and
+timestamps, are stored as their differences. Numbers of a few decimals, such as prices, are stored
+as scaled integers, and repeated strings as a dictionary. On 200,000 generated rows this was half
+the size of the same rows written one by one, and under half of gzipped JSON. A column may hold
+`null`: a bitmap marks which cells are present, and only those are stored. A nested object, a
+column of two types, or a key left `undefined` in some rows keeps an array out of a table and leaves
+it as it was. `tables: false` turns tables
+off. `pack` is asked about number columns at the array's path plus the column key.
+
 ## Extensions
 
 Any other type can be stored by registering an extension on both sides, under a type number of your

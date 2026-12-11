@@ -1,0 +1,55 @@
+{
+  "description": "String columns: mostly unique values stored as they are, repeated ones as a dictionary, in UTF-8 of one to four bytes a character.",
+  "value": {
+    "rows": [
+      {
+        "name": "Ann 0",
+        "colour": "red"
+      },
+      {
+        "name": "Émile 1",
+        "colour": "green"
+      },
+      {
+        "name": "中文 2",
+        "colour": ""
+      },
+      {
+        "name": "😀 3",
+        "colour": "red"
+      },
+      {
+        "name": "Ann 4",
+        "colour": "green"
+      },
+      {
+        "name": "Émile 5",
+        "colour": ""
+      },
+      {
+        "name": "中文 6",
+        "colour": "red"
+      },
+      {
+        "name": "😀 7",
+        "colour": "green"
+      },
+      {
+        "name": "Ann 8",
+        "colour": ""
+      },
+      {
+        "name": "Émile 9",
+        "colour": "red"
+      },
+      {
+        "name": "中文 10",
+        "colour": "green"
+      },
+      {
+        "name": "😀 11",
+        "colour": ""
+      }
+    ]
+  }
+}

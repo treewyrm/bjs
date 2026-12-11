@@ -384,9 +384,22 @@ describe('read refuses', () => {
 
   it('another version', async () => {
     const bytes = await write({})
-    bytes[3] = 2
 
-    await rejects(read(bytes), RangeError)
+    for (const version of [0, 3]) {
+      bytes[3] = version
+      await rejects(read(reseal(bytes)), RangeError)
+    }
+  })
+
+  it('a table in a version 1 document, which reads otherwise', async () => {
+    const v1 = (...bytes: number[]) => {
+      const result = holding(...bytes)
+      result[3] = 1
+      return reseal(result)
+    }
+
+    deepStrictEqual(await read(v1(0x22, 0x81, 0x82)), { v: [1, 2] })
+    await rejects(read(v1(Tag.Table, 0x00, 0x00)), TypeError)
   })
 
   it('a document with any bit flipped', async () => {
@@ -404,13 +417,13 @@ describe('read refuses', () => {
     const bytes = await write({ a: 'some text' })
 
     await rejects(read(reseal(bytes.slice(0, -3))), RangeError)
-    await rejects(read(seal(0x42, 0x4a, 0x53, 0x01, 0x00)), RangeError)
-    await rejects(read(seal(0x42, 0x4a, 0x53, 0x01, 0x00, 0x00)), RangeError)
+    await rejects(read(seal(0x42, 0x4a, 0x53, 0x02, 0x00)), RangeError)
+    await rejects(read(seal(0x42, 0x4a, 0x53, 0x02, 0x00, 0x00)), RangeError)
   })
 
   it('unknown document flags, or an unknown block method', async () => {
-    await rejects(read(seal(0x42, 0x4a, 0x53, 0x01, 0x02, ...stored([0, 0, 0x30]))), TypeError)
-    await rejects(read(seal(0x42, 0x4a, 0x53, 0x01, 0x00, 0x02, 0x03, 0, 0, 0x30)), TypeError)
+    await rejects(read(seal(0x42, 0x4a, 0x53, 0x02, 0x02, ...stored([0, 0, 0x30]))), TypeError)
+    await rejects(read(seal(0x42, 0x4a, 0x53, 0x02, 0x00, 0x02, 0x03, 0, 0, 0x30)), TypeError)
   })
 
   it('bytes after the root', async () => {
@@ -429,7 +442,7 @@ describe('read refuses', () => {
   })
 
   it('an unknown tag', async () => {
-    await rejects(read(holding(0x1a)), TypeError)
+    await rejects(read(holding(0x1b)), TypeError)
   })
 
   it('a string reference past the table', async () => {
@@ -613,7 +626,7 @@ describe('read survives fuzzing', () => {
     for (let round = 0; round < 1000; round++) {
       const body = Array.from({ length: Math.floor(next() * 64) }, () => Math.floor(next() * 256))
 
-      await expect(seal(0x42, 0x4a, 0x53, 0x01, 0x00, 0x00, body.length, ...body), `round ${round}`)
+      await expect(seal(0x42, 0x4a, 0x53, 0x02, 0x00, 0x00, body.length, ...body), `round ${round}`)
     }
   })
 })
